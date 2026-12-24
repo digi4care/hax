@@ -488,4 +488,289 @@ def test_resumed_second_starts_preferred() -> None:
         )
 
 
+def account_key(email: str, acct_id: str) -> str:
+    return f"{len(email.encode())}:{email}|{acct_id}"
+
+
+def session_files(home: Path) -> list[Path]:
+    return sorted((home / "state").rglob("*.jsonl"))
+
+
+def model_posts(fake: fake_codex.FakeCodex) -> list[dict[str, object]]:
+    return [
+        r
+        for r in fake.requests
+        if r["method"] == "POST" and str(r["path"]).startswith("/backend-api/codex/responses")
+    ]
+
+
+def test_oauth_refresh_preserves_pool_and_uses_new_bearer() -> None:
+    """F1: a real 2xx token refresh on a 2-account pool updates the on-disk pool atomically,
+    adopts the refreshed access token in memory for model requests, and exits clean under LSan."""
+    home, workdir = harness.make_home()
+    key_a = account_key("a@example.com", "a")
+    id_token_a = fake_codex.jwt_for("a@example.com", "a")
+    fake_codex.seed_codex_pool(
+        home,
+        [
+            {
+                "account_id": "a",
+                "access_token": fake_codex.jwt_for("a@example.com", "a", exp=1000),
+                "refresh_token": "refreshA",
+                "id_token": id_token_a,
+                "note": "meta-a",
+            },
+            {
+                "account_id": "b",
+                "access_token": "tokenB",
+                "refresh_token": "refreshB",
+                "id_token": fake_codex.jwt_for("b@example.com", "b"),
+                "note": "meta-b",
+            },
+        ],
+        active="a",
+    )
+    store_path = home / "state" / "hax" / "auth.json"
+    store_doc = json.loads(store_path.read_text(encoding="utf-8"))
+    store_doc["codex"]["pool_meta"] = "keep-pool-meta"
+    store_path.write_text(json.dumps(store_doc) + "\n", encoding="utf-8")
+
+    refreshed_at = fake_codex.jwt_for("a@example.com", "a", exp=4102444800)
+    with fake_codex.FakeCodex(home, mode="ok") as fake:
+        fake.token_payload = {
+            "access_token": refreshed_at,
+            "refresh_token": "rotated-refreshA",
+        }
+        result = run_hax(home, workdir, fake, ["-p", "hi"], {"HAX_NO_SESSION": "0"})
+        harness.expect(result.returncode == 0, "refreshing run exits 0", result)
+        harness.expect(
+            "AddressSanitizer" not in (result.stderr + result.stdout)
+            and "LeakSanitizer" not in (result.stderr + result.stdout),
+            "no ASan/LSan report",
+            result,
+        )
+        token_posts = [r for r in fake.requests if str(r["path"]).startswith("/oauth/token")]
+        harness.expect(len(token_posts) == 1, "exactly one token refresh POST", result)
+        harness.expect(fake.refresh_count == 1, "fixture saw one refresh", result)
+        refresh_body = json.loads(token_posts[0]["body"])
+        harness.expect(
+            refresh_body.get("grant_type") == "refresh_token"
+            and refresh_body.get("refresh_token") == "refreshA",
+            "refresh request used account a's refresh token",
+            result,
+        )
+
+        posts = model_posts(fake)
+        harness.expect(len(posts) >= 1, "model request was made", result)
+        harness.expect(
+            all(p["authorization"] == "Bearer " + refreshed_at for p in posts),
+            "model requests use the refreshed access token",
+            result,
+        )
+        harness.expect(
+            all(p["account"] == "a" for p in posts),
+            "model requests stay on pool account a",
+            result,
+        )
+
+        persisted = json.loads(store_path.read_text(encoding="utf-8"))["codex"]
+        harness.expect(
+            persisted["active_account_id"] == key_a and persisted["pool_meta"] == "keep-pool-meta",
+            "store active binding and entry metadata intact",
+            result,
+        )
+        accounts = {a["account_id"]: a for a in persisted["accounts"]}
+        harness.expect(len(accounts) == 2, "both pool accounts remain on disk", result)
+        harness.expect(
+            accounts["a"]["access_token"] == refreshed_at
+            and accounts["a"]["refresh_token"] == "rotated-refreshA"
+            and accounts["a"]["id_token"] == id_token_a
+            and accounts["a"]["note"] == "meta-a",
+            "account a tokens updated and metadata/id_token preserved",
+            result,
+        )
+        harness.expect(
+            accounts["b"]["access_token"] == "tokenB"
+            and accounts["b"]["refresh_token"] == "refreshB"
+            and accounts["b"]["note"] == "meta-b",
+            "sibling account b untouched",
+            result,
+        )
+
+
+def test_resume_unavailable_startup_exits_1() -> None:
+    """F3: startup --resume on an unavailable recorded account fails closed with exit 1."""
+    home, workdir = harness.make_home()
+    key_a = account_key("a@example.com", "a")
+    key_b = account_key("b@example.com", "b")
+    fake_codex.seed_codex_pool(
+        home,
+        [
+            {
+                "account_id": "a",
+                "access_token": "tokenA",
+                "refresh_token": "refreshA",
+                "id_token": fake_codex.jwt_for("a@example.com", "a"),
+            },
+            {
+                "account_id": "b",
+                "access_token": "tokenB",
+                "refresh_token": "refreshB",
+                "id_token": fake_codex.jwt_for("b@example.com", "b"),
+            },
+        ],
+        active="b",
+    )
+    with fake_codex.FakeCodex(home, mode="ok") as fake:
+        first = run_hax(home, workdir, fake, ["-p", "target-prompt"], {"HAX_NO_SESSION": "0"})
+        harness.expect(first.returncode == 0, "target run succeeds", first)
+        files = session_files(home)
+        harness.expect(len(files) == 1, "one target session recorded", first)
+        target_path = files[0]
+        before_lines = target_path.read_text(encoding="utf-8").splitlines()
+        header = json.loads(before_lines[0])
+        harness.expect(header.get("account") == key_b, "target session recorded B binding", first)
+
+        store_path = home / "state" / "hax" / "auth.json"
+        store = json.loads(store_path.read_text(encoding="utf-8"))
+        store["codex"]["active_account_id"] = key_a
+        for acct in store["codex"]["accounts"]:
+            if acct["account_id"] == "b":
+                acct["access_token"] = fake_codex.jwt_for("b@example.com", "b", exp=1000)
+        store_path.write_text(json.dumps(store) + "\n", encoding="utf-8")
+
+        fake.token_status = 500
+        fake.token_payload = {"error": "internal_error"}
+        fake.requests.clear()
+        result = run_hax(home, workdir, fake, ["--resume=" + header["id"]], {"HAX_NO_SESSION": "0"})
+        harness.expect(
+            result.returncode == 1,
+            "startup --resume exits 1 on unavailable account instead of entering REPL",
+            result,
+        )
+        combined = result.stdout + result.stderr
+        harness.expect(
+            "cannot resume saved account" in combined,
+            "startup reports unavailable resume error",
+            result,
+        )
+        harness.expect(
+            len(model_posts(fake)) == 0, "no model request sent on failed resume", result
+        )
+        harness.expect(
+            target_path.read_text(encoding="utf-8").splitlines() == before_lines,
+            "target session log untouched",
+            result,
+        )
+
+
+def test_interactive_resume_abort_keeps_session_and_live_binding() -> None:
+    """F3: interactive /resume abort for an unavailable account leaves the prior session log
+    open/unchanged and does not poison the live provider's account binding for later turns."""
+    home, workdir = harness.make_home()
+    key_a = account_key("a@example.com", "a")
+    key_b = account_key("b@example.com", "b")
+    fake_codex.seed_codex_pool(
+        home,
+        [
+            {
+                "account_id": "a",
+                "access_token": "tokenA",
+                "refresh_token": "refreshA",
+                "id_token": fake_codex.jwt_for("a@example.com", "a"),
+            },
+            {
+                "account_id": "b",
+                "access_token": "tokenB",
+                "refresh_token": "refreshB",
+                "id_token": fake_codex.jwt_for("b@example.com", "b"),
+            },
+        ],
+        active="b",
+    )
+    with fake_codex.FakeCodex(home, mode="ok") as fake:
+        first = run_hax(home, workdir, fake, ["-p", "target-prompt"], {"HAX_NO_SESSION": "0"})
+        harness.expect(first.returncode == 0, "target run succeeds", first)
+        files = session_files(home)
+        harness.expect(len(files) == 1, "one target session recorded", first)
+        target_path = files[0]
+        target_before = target_path.read_bytes()
+        target_header = json.loads(target_before.split(b"\n", 1)[0])
+        harness.expect(target_header.get("account") == key_b, "target bound to B", first)
+
+        store_path = home / "state" / "hax" / "auth.json"
+        store = json.loads(store_path.read_text(encoding="utf-8"))
+        store["codex"]["active_account_id"] = key_a
+        for acct in store["codex"]["accounts"]:
+            if acct["account_id"] == "b":
+                acct["access_token"] = fake_codex.jwt_for("b@example.com", "b", exp=1000)
+        store_path.write_text(json.dumps(store) + "\n", encoding="utf-8")
+        fake.token_status = 500
+        fake.token_payload = {"error": "internal_error"}
+
+        term = harness.Terminal(
+            "",
+            home=home,
+            workdir=workdir,
+            extra_env=codex_env(home, fake, {"HAX_NO_SESSION": "0"}),
+        )
+        term.wait_for("❯")
+        term.record_output()
+        term.type("prior-turn")
+        term.send("Enter")
+        term.wait_output(b"Hello", count=1, timeout=15)
+        term.wait_for("❯")
+
+        current_files = [p for p in session_files(home) if p != target_path]
+        harness.expect(len(current_files) == 1, "one live session file", first)
+        current_path = current_files[0]
+        current_before = current_path.read_bytes()
+        harness.expect(b"prior-turn" in current_before, "live session recorded prior turn", first)
+
+        refreshes_before = fake.refresh_count
+        fake.requests.clear()
+        term.type("/resume")
+        term.send("Enter")
+        term.wait_for("resume a conversation")
+        term.send("Enter")
+        term.wait_output(b"cannot resume saved account", count=1, timeout=15)
+        term.wait_for("❯")
+        harness.expect(
+            fake.refresh_count > refreshes_before,
+            "preflight attempted to refresh the unavailable target account",
+            first,
+        )
+
+        # Send a follow-up turn on the SAME session: must still run on account A.
+        fake.requests.clear()
+        term.type("after-abort")
+        term.send("Enter")
+        term.wait_output(b"Hello", count=2, timeout=15)
+        term.wait_for("❯")
+
+        followup_posts = model_posts(fake)
+        harness.expect(len(followup_posts) >= 1, "follow-up model request made", first)
+        harness.expect(
+            all(
+                p["authorization"] == "Bearer tokenA" and p["account"] == "a"
+                for p in followup_posts
+            ),
+            "live provider binding still serves account A after aborted resume",
+            first,
+        )
+        harness.expect(
+            current_path.read_bytes().count(b"prior-turn") >= 1
+            and b"after-abort" in current_path.read_bytes(),
+            "follow-up recorded into original prior session log",
+            first,
+        )
+        harness.expect(
+            target_path.read_bytes() == target_before,
+            "target session log never adopted or appended",
+            first,
+        )
+        term.send("C-d")
+        term.close()
+
+
 harness.main(globals())
