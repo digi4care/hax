@@ -394,18 +394,23 @@ static enum cred_store_verdict refresh_transaction(json_t *entry, json_t **repla
         return CRED_STORE_KEEP;
     }
 
-    json_incref(account);
-    if (codex_login_apply_refresh(account, response) != 0) {
+    /* entry is borrowed from root: mutate and return an owned deep copy so a failed save or
+     * store-side reference count never disturbs or frees the caller's loaded tree. */
+    json_t *next = json_deep_copy(entry);
+    char *pool_key = pool_key_of_account_object(account);
+    json_t *next_account = pool_key ? codex_accounts_entry_find(next, pool_key) : NULL;
+    free(pool_key);
+    if (!next_account || codex_login_apply_refresh(next_account, response) != 0) {
         /* A 2xx that does not parse as a token response is gateway interference, not a verdict
          * on the grant. */
         tx->transient = 1;
-        json_decref(account);
+        json_decref(next);
         free(response);
         return CRED_STORE_KEEP;
     }
     free(response);
-    tx->adopted = json_deep_copy(entry);
-    *replacement = entry;
+    tx->adopted = json_deep_copy(next);
+    *replacement = next;
     return CRED_STORE_WRITE;
 }
 

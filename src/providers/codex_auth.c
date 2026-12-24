@@ -447,6 +447,8 @@ static int codex_auth_failover(void *auth, const struct http_quota_evidence *evi
     (void)tick_user;
     struct codex_auth_session *session = auth;
 
+    /* Report pool exhaustion only for this response's exhausted failover pass. */
+    session->pool_exhausted = 0;
     if (codex_classify_quota(evidence) != CODEX_QUOTA_CREDENTIAL_ELIGIBLE)
         return 0;
     if (session->pin_explicit || !session->route_quota_failover ||
@@ -679,10 +681,9 @@ static void codex_auth_begin_user_turn(void *auth)
 
 static char *codex_auth_error_message(void *auth, long http_status, const char *error_body)
 {
-    (void)http_status;
     (void)error_body;
     struct codex_auth_session *session = auth;
-    if (session->pool_exhausted)
+    if (session->pool_exhausted && http_status == 429)
         return xstrdup(CODEX_POOL_QUOTA_EXHAUSTED);
     return NULL;
 }
@@ -895,8 +896,7 @@ static const char *codex_auth_op_account_id(const void *auth)
 static int codex_auth_op_pin_account(void *auth, const char *account_id)
 {
     struct codex_auth_session *session = auth;
-    codex_auth_session_pin(session, account_id);
-    return session->account_blocked ? -1 : 0;
+    return codex_auth_session_pin(session, account_id);
 }
 
 static char *codex_auth_op_take_notice(void *auth)
@@ -988,7 +988,7 @@ void codex_auth_session_reload(struct codex_auth_session *session)
     }
 }
 
-void codex_auth_session_pin(struct codex_auth_session *session, const char *account_id)
+int codex_auth_session_pin(struct codex_auth_session *session, const char *account_id)
 {
     if (!account_id || !*account_id) {
         /* /accounts unpin: clear hard pin without disabling pool entries and bind account_pin
@@ -1003,29 +1003,22 @@ void codex_auth_session_pin(struct codex_auth_session *session, const char *acco
             free(session->account_pin);
             session->account_pin = key;
         }
-        return;
+        return 0;
     }
 
     if (session->pool.count == 0)
         load_session_pool(session);
     size_t index = pool_index_of(session, account_id);
-    if (index != SIZE_MAX) {
-        set_pool_binding(session, index);
-        session->pin_explicit = 1;
-        session->pool_exhausted = 0;
-        if (!session->pool.accounts[index].disabled) {
-            adopt_pool_account(session, index);
-            return;
-        }
-    } else {
-        free(session->account_pin);
-        session->account_pin = xstrdup(account_id);
-        session->pin_explicit = 1;
-    }
-    /* The pool does not hold this account (or it is disabled): report the change instead of
-     * adopting another account. */
-    codex_auth_release(&session->auth);
-    session->account_blocked = 1;
+    /* Reject before mutating any session state: a failed pin must leave the live binding,
+     * credentials, pin flags and account_blocked untouched. */
+    if (index == SIZE_MAX || session->pool.accounts[index].disabled)
+        return -1;
+
+    set_pool_binding(session, index);
+    session->pin_explicit = 1;
+    session->pool_exhausted = 0;
+    adopt_pool_account(session, index);
+    return 0;
 }
 
 int codex_auth_session_is_pinned(const struct codex_auth_session *session)

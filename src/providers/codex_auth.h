@@ -104,10 +104,10 @@ const char *codex_auth_session_email(const struct codex_auth_session *session);
 const char *codex_auth_session_account_id(const struct codex_auth_session *session);
 
 /* Hard-pin the session to a stored account by pool key (or raw account_id): adopts that account's
- * credentials when the pool holds them; when it does not, reports account-changed instead of
- * adopting another. Passing NULL/empty clears pin_explicit to 0 (unpin) and rebinds account_pin
- * to the currently serving pool key without disabling pool entries. */
-void codex_auth_session_pin(struct codex_auth_session *session, const char *account_id);
+ * credentials and returns 0 when enabled pool credentials exist. Returns -1 without changing
+ * session state when unknown or disabled. Passing NULL/empty clears pin_explicit to 0 (unpin)
+ * and rebinds account_pin to the currently serving pool key without disabling pool entries. */
+int codex_auth_session_pin(struct codex_auth_session *session, const char *account_id);
 
 /* Non-zero when the session has an explicit hard pin (`pin_explicit`). */
 int codex_auth_session_is_pinned(const struct codex_auth_session *session);

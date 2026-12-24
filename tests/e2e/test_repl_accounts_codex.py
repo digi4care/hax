@@ -4,6 +4,8 @@ fixture (so /login-model startup can reach its pinned model probe). Pool transfo
 stay covered by tests/providers/test_codex_accounts.c; here the assertions are the rendered
 list marks, pin confirmation, and remove confirmation visible from the REPL."""
 
+import json
+
 import fake_codex
 import harness
 

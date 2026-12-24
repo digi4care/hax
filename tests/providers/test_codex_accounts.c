@@ -96,6 +96,7 @@ static void test_id01_upsert_same(void)
     free(key_before);
     free(key_after);
     json_decref(next);
+    json_decref(entry);
     json_decref(account1);
     json_decref(account2);
 }
@@ -113,7 +114,9 @@ static void test_id02_two_workspaces(void)
                            "refresh_token", "r2", "id_token", id2);
 
     json_t *entry = codex_accounts_entry_upsert(NULL, a1);
-    entry = codex_accounts_entry_upsert(entry, a2);
+    json_t *next = codex_accounts_entry_upsert(entry, a2);
+    json_decref(entry);
+    entry = next;
     EXPECT(entry != NULL);
     struct codex_account_pool pool = {0};
     EXPECT(codex_account_pool_from_entry(entry, &pool) == 0);
@@ -144,7 +147,9 @@ static void test_id03_two_emails_same_workspace(void)
                           "refresh_token", "rb", "id_token", idb);
 
     json_t *entry = codex_accounts_entry_upsert(NULL, a);
-    entry = codex_accounts_entry_upsert(entry, b);
+    json_t *next = codex_accounts_entry_upsert(entry, b);
+    json_decref(entry);
+    entry = next;
     EXPECT(entry != NULL);
     struct codex_account_pool pool = {0};
     EXPECT(codex_account_pool_from_entry(entry, &pool) == 0);
@@ -345,7 +350,9 @@ static void test_resolve_target(void)
     json_t *bob = json_pack("{s:s,s:s,s:s,s:s}", "account_id", "W1", "access_token", "tb",
                             "refresh_token", "rb", "id_token", idb);
     json_t *entry = codex_accounts_entry_upsert(NULL, alice);
-    entry = codex_accounts_entry_upsert(entry, bob);
+    json_t *next = codex_accounts_entry_upsert(entry, bob);
+    json_decref(entry);
+    entry = next;
 
     /* ambiguous W1 */
     char *before = json_dumps(entry, 0);

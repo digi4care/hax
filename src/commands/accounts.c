@@ -8,9 +8,11 @@
 #include <string.h>
 
 #include "agent.h"
+#include "agent_core.h"
 #include "config.h"
 #include "cred_store.h"
 #include "provider.h"
+#include "session.h"
 #include "xalloc.h"
 #include "providers/codex.h"
 #include "providers/codex_accounts.h"
@@ -29,6 +31,14 @@
 static int current_provider_is_codex(struct agent_state *state)
 {
     return state->provider && strcmp(provider_stable_id(state->provider), CODEX_PROVIDER_ID) == 0;
+}
+
+static void record_account_binding(struct agent_state *state)
+{
+    struct agent_session *session = state->session;
+    session_log_set_meta(state->session_log, agent_provider_log_name(state->provider),
+                         session->model, session->model_label, session->effort,
+                         config_str("preset"), provider_account_id(state->provider));
 }
 
 static size_t parse_env_names(const char *raw, char ***names_out)
@@ -310,6 +320,7 @@ static void accounts_pin(struct agent_state *state, const char *target)
             free_env_names(env_names, env_count);
             return;
         }
+        record_account_binding(state);
         ui_note("%s pinned to account %s", route_id, env_names[idx]);
         free_env_names(env_names, env_count);
         return;
@@ -339,6 +350,7 @@ static void accounts_pin(struct agent_state *state, const char *target)
         free(resolved_key);
         return;
     }
+    record_account_binding(state);
     ui_note("codex pinned to account %s", label);
     free(label);
     free(resolved_key);
@@ -356,6 +368,7 @@ static void accounts_unpin(struct agent_state *state)
             return;
         }
         provider_pin_account(state->provider, NULL);
+        record_account_binding(state);
         ui_note("%s unpinned", route_id);
         return;
     }
@@ -365,6 +378,7 @@ static void accounts_unpin(struct agent_state *state)
         return;
     }
     provider_pin_account(state->provider, NULL);
+    record_account_binding(state);
     ui_note("codex unpinned");
 }
 

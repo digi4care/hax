@@ -621,7 +621,8 @@ static const struct http_auth_ops KEY_POOL_OPS = {
     .headers = key_pool_headers,
     .recover = key_pool_recover,
     .failover = key_pool_failover,
-    .unauthorized_message = key_pool_unavailable_message,
+    /* A 401 from the endpoint means the selected key was rejected, not unset: leave
+     * unauthorized_message NULL so 401s use standard format_api_error formatting. */
     .account_id = key_pool_account_id,
     .pin_account = key_pool_pin_account,
     .is_hard_pinned = key_pool_is_hard_pinned,
@@ -761,9 +762,13 @@ static int http_provider_stream(struct provider *base, const struct context *con
 
     if (provider->auth.ops) {
         if (provider->auth.ops->prepare(provider->auth.state, 1, tick, tick_user) != 0) {
-            char *message = provider->auth.ops->unauthorized_message
-                                ? provider->auth.ops->unauthorized_message(provider->auth.state)
-                                : xstrdup("credentials unavailable");
+            char *message;
+            if (provider->auth.ops == &KEY_POOL_OPS)
+                message = key_pool_unavailable_message(provider->auth.state);
+            else
+                message = provider->auth.ops->unauthorized_message
+                              ? provider->auth.ops->unauthorized_message(provider->auth.state)
+                              : xstrdup("credentials unavailable");
             struct stream_event error = {
                 .kind = EV_ERROR,
                 .u.error = {.message = message, .http_status = 401},

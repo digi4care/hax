@@ -49,20 +49,24 @@ static void test_logout_active_vs_all(void)
 {
     setenv("XDG_STATE_HOME", t_tempdir(), 1);
 
-    EXPECT(cred_store_set("codex", two_account_entry()) == 0);
+    json_t *entry = two_account_entry();
+    EXPECT(cred_store_set("codex", entry) == 0);
+    json_decref(entry);
     EXPECT(codex_logout_run() == 1);
-    json_t *entry = cred_store_get("codex");
-    EXPECT(entry != NULL);
-    if (entry) {
-        EXPECT(json_array_size(json_object_get(entry, "accounts")) == 1);
-        EXPECT(json_string_value(json_object_get(entry, "active_account_id")) != NULL);
-        if (json_string_value(json_object_get(entry, "active_account_id")))
-            EXPECT_STR_EQ(json_string_value(json_object_get(entry, "active_account_id")), "b");
-        json_decref(entry);
+    json_t *got = cred_store_get("codex");
+    EXPECT(got != NULL);
+    if (got) {
+        EXPECT(json_array_size(json_object_get(got, "accounts")) == 1);
+        EXPECT(json_string_value(json_object_get(got, "active_account_id")) != NULL);
+        if (json_string_value(json_object_get(got, "active_account_id")))
+            EXPECT_STR_EQ(json_string_value(json_object_get(got, "active_account_id")), "b");
+        json_decref(got);
     }
 
     /* --all rejection leaves store unchanged. */
-    EXPECT(cred_store_set("codex", two_account_entry()) == 0);
+    json_t *entry2 = two_account_entry();
+    EXPECT(cred_store_set("codex", entry2) == 0);
+    json_decref(entry2);
     json_t *before = cred_store_get("codex");
     char *provider_out = NULL;
     char *error_out = NULL;

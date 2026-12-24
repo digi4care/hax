@@ -68,6 +68,8 @@ class FakeCodex:
                 self.marker = parts[1] if parts[1] else None
             self.mode = "failover"
         self.refresh_count = 0
+        self.token_status = 200
+        self.token_payload: dict[str, Any] | None = None
         self.requests: list[dict[str, Any]] = []
         self.dir = home / "fake-codex"
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -108,7 +110,7 @@ class FakeCodex:
             "-out",
             str(srv_csr),
         )
-        ext.write_text("subjectAltName=DNS:chatgpt.com\n")
+        ext.write_text("subjectAltName=DNS:chatgpt.com,DNS:auth.openai.com\n")
         _openssl(
             "x509",
             "-req",
@@ -201,6 +203,18 @@ class FakeCodex:
 
             def do_POST(self) -> None:
                 entry = self._record()
+                if self.path.startswith("/oauth/token"):
+                    fixture.refresh_count += 1
+                    payload = (
+                        fixture.token_payload
+                        if fixture.token_payload is not None
+                        else {
+                            "access_token": "refreshed-access-default",
+                            "refresh_token": "refreshed-refresh-default",
+                        }
+                    )
+                    self._json(fixture.token_status, payload)
+                    return
                 if not self.path.startswith("/backend-api/codex/responses"):
                     self.send_error(404)
                     return
@@ -317,15 +331,15 @@ def _b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
-def jwt_for(email: str, account_id: str) -> str:
-    """Unsigned JWT-shaped id_token carrying the claims codex_jwt_email/account_id read."""
+def jwt_for(email: str, account_id: str, exp: int = 9999999999) -> str:
+    """Unsigned JWT-shaped token carrying the claims codex_jwt_email/account_id/exp read."""
     header = _b64url(b'{"alg":"none","typ":"JWT"}')
     payload = _b64url(
         json.dumps(
             {
                 "email": email,
                 "https://api.openai.com/auth": {"chatgpt_account_id": account_id},
-                "exp": 9999999999,
+                "exp": exp,
             },
             separators=(",", ":"),
         ).encode()

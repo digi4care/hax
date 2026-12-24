@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 
 #include "catalog.h"
@@ -1770,6 +1774,69 @@ static void test_key_pool_wire_switch_loopback(void)
     unsetenv("K_ALT");
 }
 
+/* F6: HTTP 401 on a key pool WITH configured env keys surfaces standard HTTP 401 API error text,
+ * not the missing-key diagnostic; a pool with NO configured keys fails prepare before HTTP. */
+static void test_key_pool_401_and_missing_diagnostic(void)
+{
+    const char *id = "kpf6";
+    setenv("KPF6_MAIN", "sk-configured-main", 1);
+    setenv("KPF6_ALT", "sk-configured-alt", 1);
+    EXPECT(config_load(
+               "{\"providers\":{\"kpf6\":{\"api_key_pool_env\":\"KPF6_MAIN,KPF6_ALT\"}}}") == 0);
+
+    const char *resp401 =
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 48\r\nConnection: close\r\n\r\n"
+        "{\"error\":{\"message\":\"Invalid API key provided\"}}";
+    struct wire_capture cap;
+    wire_pool_stream_once(id, "openai-completions", NULL, resp401, &cap);
+    EXPECT(cap.served == 1);
+    EXPECT(cap.n_errors == 1);
+    EXPECT(strstr(cap.log_message, "HTTP 401") != NULL);
+    EXPECT(strstr(cap.log_message, "Invalid API key provided") != NULL);
+    EXPECT(strstr(cap.log_message, "not set") == NULL);
+    EXPECT(strstr(cap.log_message, "no API key available") == NULL);
+
+    /* Missing keys: prepare fails with the pool diagnostic and makes zero HTTP requests. */
+    unsetenv("KPF6_MAIN");
+    unsetenv("KPF6_ALT");
+    struct loopback server = {.n_requests = 1};
+    int port = loopback_start(&server);
+    EXPECT(port > 0);
+    if (port > 0) {
+        char base_url[64];
+        snprintf(base_url, sizeof(base_url), "http://127.0.0.1:%d", port);
+        struct provider_def def = {.id = id, .api = "openai-completions", .base_url = base_url};
+        struct provider *p = http_provider_new(&def);
+        EXPECT(p != NULL);
+        if (p) {
+            struct item items[] = {{.kind = ITEM_USER_MESSAGE, .text = "hello"}};
+            struct context context = {
+                .items = items, .n_items = 1, .image_input = 1, .session_id = "conv-a"};
+            struct error_log log = {0};
+            int rc = p->stream(p, &context, "model-id", log_error, &log, NULL, NULL);
+            EXPECT(rc != 0);
+            EXPECT(log.n_errors == 1);
+            EXPECT(strstr(log.message, "no API key available for account pool") != NULL);
+            p->destroy(p);
+        }
+        EXPECT(atomic_load(&server.served) == 0);
+        /* Wake the server thread's poll so loopback_stop joins immediately. */
+        int wake = socket(AF_INET, SOCK_STREAM, 0);
+        if (wake >= 0) {
+            struct sockaddr_in addr = {.sin_family = AF_INET,
+                                       .sin_port = htons((unsigned short)port)};
+            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+            int wake_rc = connect(wake, (struct sockaddr *)&addr, sizeof(addr));
+            (void)wake_rc;
+            close(wake);
+        }
+        loopback_stop(&server);
+    }
+    EXPECT(config_load(NULL) == 0);
+    unsetenv("KPF6_MAIN");
+    unsetenv("KPF6_ALT");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -1790,6 +1857,7 @@ int main(void)
     test_key_pool_failover_429_marker();
     test_two_route_isolation();
     test_key_pool_wire_switch_loopback();
+    test_key_pool_401_and_missing_diagnostic();
     test_def_extra_body_and_defaults();
     test_def_extra_headers_follow_conversation();
     test_system_message_follows_def();

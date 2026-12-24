@@ -810,6 +810,122 @@ static void test_failover_non_trigger_matrix(void)
     cred_store_delete("codex");
 }
 
+/* T-FO non-sticky: an exhausted pool that then sees a non-eligible 500 or non-quota 429 must not
+ * keep reporting quota exhaustion; a fresh eligible 429 that exhausts the pool re-arms it. */
+static void test_failover_exhaustion_not_sticky(void)
+{
+    auth_home();
+    const char *emails[] = {"a@example.com", "b@example.com"};
+    const char *ids[] = {"W_a", "W_b"};
+    char *keys[2] = {0};
+    seed_pool(emails, ids, 2, 3600, keys);
+    struct http_auth_source src = open_codex_source();
+    struct http_quota_evidence eligible = {
+        .status = 429, .rate_limit_marker = "workspace_owner_usage_limit_reached"};
+    struct http_quota_evidence http500 = {.status = 500};
+    struct http_quota_evidence rate429 = {.status = 429, .rate_limit_marker = "rate_limit_reached"};
+
+    EXPECT(src.ops->failover(src.state, &eligible, NULL, NULL) == 1);
+    EXPECT(src.ops->failover(src.state, &eligible, NULL, NULL) == 0);
+    const char *want_exhausted =
+        "codex: all pool accounts are quota-exhausted or unavailable — retry later or "
+        "run /accounts";
+    char *err = src.ops->error_message(src.state, 429, NULL);
+    EXPECT(err != NULL && strcmp(err, want_exhausted) == 0);
+    free(err);
+
+    /* Non-eligible 500 pass clears the previous pass's exhaustion flag. */
+    EXPECT(src.ops->failover(src.state, &http500, NULL, NULL) == 0);
+    EXPECT(src.ops->error_message(src.state, 500, NULL) == NULL);
+    err = src.ops->error_message(src.state, 429, NULL);
+    EXPECT(err == NULL);
+    free(err);
+
+    /* Re-arm on C-free pool: exhaustion flag set again, then cleared by non-quota 429. */
+    EXPECT(src.ops->failover(src.state, &eligible, NULL, NULL) == 0);
+    err = src.ops->error_message(src.state, 429, NULL);
+    EXPECT(err != NULL && strcmp(err, want_exhausted) == 0);
+    free(err);
+    EXPECT(src.ops->failover(src.state, &rate429, NULL, NULL) == 0);
+    err = src.ops->error_message(src.state, 429, NULL);
+    EXPECT(err == NULL);
+    free(err);
+
+    /* Subsequent eligible 429 exhausting the pool on THIS pass still reports exhaustion. */
+    EXPECT(src.ops->failover(src.state, &eligible, NULL, NULL) == 0);
+    err = src.ops->error_message(src.state, 429, NULL);
+    EXPECT(err != NULL && strcmp(err, want_exhausted) == 0);
+    free(err);
+
+    for (int i = 0; i < 2; i++)
+        free(keys[i]);
+    close_codex_source(&src);
+}
+
+static void mark_store_account_disabled(const char *account_id)
+{
+    json_t *entry = cred_store_get("codex");
+    EXPECT(entry != NULL);
+    json_t *accounts = entry ? json_object_get(entry, "accounts") : NULL;
+    size_t i = 0;
+    json_t *acct = NULL;
+    json_array_foreach(accounts, i, acct)
+    {
+        const char *id = json_string_value(json_object_get(acct, "account_id"));
+        if (id && strcmp(id, account_id) == 0)
+            json_object_set_new(acct, "disabled", json_true());
+    }
+    EXPECT(entry && cred_store_set("codex", entry) == 0);
+    json_decref(entry);
+}
+
+/* F4: rejected pin of an unknown or disabled account returns -1 without touching live binding,
+ * explicit pin flags or next-request auth; enabled pin and unpin return 0. */
+static void test_pin_rejected_keeps_live_binding(void)
+{
+    auth_home();
+    const char *emails[] = {"a@example.com", "b@example.com", "c@example.com"};
+    const char *ids[] = {"W_a", "W_b", "W_c"};
+    char *keys[3] = {0};
+    seed_pool(emails, ids, 3, 3600, keys);
+    mark_store_account_disabled("W_c");
+
+    struct http_auth_source src = open_codex_source();
+    EXPECT(src.ops->pin_account(src.state, "no-such-pool-key") == -1);
+    EXPECT(src.ops->pin_account(src.state, keys[2]) == -1); /* disabled account */
+    EXPECT(src.ops->is_hard_pinned(src.state) == 0);
+    EXPECT(src.ops->prepare(src.state, 1, NULL, NULL) == 0);
+    EXPECT(serving_acct_is(&src, "W_a") && !serving_acct_is(&src, "W_c"));
+
+    /* Pin an enabled target: succeeds and hard-pins B. */
+    EXPECT(src.ops->pin_account(src.state, keys[1]) == 0);
+    EXPECT(src.ops->is_hard_pinned(src.state) != 0);
+    EXPECT(src.ops->prepare(src.state, 1, NULL, NULL) == 0);
+    EXPECT(serving_acct_is(&src, "W_b"));
+
+    /* A rejected pin while already pinned to B leaves B's pin and live auth intact. */
+    EXPECT(src.ops->pin_account(src.state, keys[2]) == -1);
+    EXPECT(src.ops->pin_account(src.state, "no-such-pool-key") == -1);
+    EXPECT(src.ops->is_hard_pinned(src.state) != 0);
+    EXPECT(src.ops->prepare(src.state, 1, NULL, NULL) == 0);
+    EXPECT(serving_acct_is(&src, "W_b"));
+    char *want_header = xasprintf("chatgpt-account-id: W_b");
+    char **h = src.ops->headers(src.state, "sess", 1);
+    EXPECT(headers_contain(h, want_header));
+    string_array_free(h);
+    free(want_header);
+
+    /* Unpin returns 0, clears the hard pin and leaves live credentials working. */
+    EXPECT(src.ops->pin_account(src.state, NULL) == 0);
+    EXPECT(src.ops->is_hard_pinned(src.state) == 0);
+    EXPECT(src.ops->prepare(src.state, 1, NULL, NULL) == 0);
+    EXPECT(serving_acct_is(&src, "W_b"));
+
+    for (int i = 0; i < 3; i++)
+        free(keys[i]);
+    close_codex_source(&src);
+}
+
 static void set_offline_proxy(int enable)
 {
     if (enable) {
@@ -1115,6 +1231,8 @@ int main(void)
     test_failover_marker_switch_and_exhaustion();
     test_failover_hard_pin_blocks();
     test_failover_non_trigger_matrix();
+    test_failover_exhaustion_not_sticky();
+    test_pin_rejected_keeps_live_binding();
     test_recover_stays_on_current_account();
     test_set_preferred_and_missing_fallback();
     test_begin_user_turn_exhaustion_semantics();
