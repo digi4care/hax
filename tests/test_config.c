@@ -103,6 +103,19 @@ static void test_registry_default(void)
     unsetenv("HAX_LLAMACPP_PORT");
 }
 
+static void test_accounts_strategy_setting(void)
+{
+    clear_env();
+    config_load(NULL);
+    /* Registered with failover as the default; round-robin is opt-in only. */
+    EXPECT_STR_EQ(config_default("accounts.strategy"), "failover");
+    EXPECT_STR_EQ(config_str("accounts.strategy"), "failover");
+    /* Env tier can opt into round-robin explicitly. */
+    setenv("HAX_ACCOUNTS_STRATEGY", "round-robin", 1);
+    EXPECT_STR_EQ(config_str("accounts.strategy"), "round-robin");
+    unsetenv("HAX_ACCOUNTS_STRATEGY");
+}
+
 static void test_default_on_unset_and_invalid(void)
 {
     clear_env();
@@ -774,6 +787,7 @@ static void test_string_and_integer_value_validation(void)
 
     /* Boolean aliases do not bypass bounds when attached to a numeric setting. */
     const struct config_setting mixed_bool = {
+        .key = "mixed_bool",
         .choices = CONFIG_CHOICES_BOOL,
         .kind = CONFIG_KIND_INT,
         .min = 20,
@@ -2223,6 +2237,61 @@ static void test_parse_duration_invalid(void)
     EXPECT(parse_duration_ms("99999999999999999999") == -1);
 }
 
+/* Regression: NULL setting->key must not crash. */
+static void test_null_key_config_value_valid(void)
+{
+    struct config_setting s = {0};
+    s.kind = CONFIG_KIND_STRING;
+    s.choices = NULL;
+    /* valid scalar string value validates true without crashing */
+    EXPECT(config_value_valid(&s, "hello") == 1);
+    /* at least no crash */
+    (void)s;
+}
+
+/* accounts.strategy validation and json_node unset vs set. */
+static void test_accounts_strategy_validation(void)
+{
+    clear_env();
+    config_load(NULL);
+    EXPECT_STR_EQ(config_default("accounts.strategy"), "failover");
+    /* unset -> config_json_node NULL */
+    EXPECT(config_json_node("accounts.strategy") == NULL);
+    /* explicitly set failover -> non-NULL */
+    EXPECT(config_load("{\"accounts\": {\"strategy\": \"failover\"}}") == 0);
+    EXPECT(config_json_node("accounts.strategy") != NULL);
+    /* config_value_valid for failover/round-robin valid, random/""/failover-now invalid */
+    const struct config_setting *st = config_setting_find("accounts.strategy");
+    EXPECT(st != NULL);
+    EXPECT(config_value_valid(st, "failover"));
+    EXPECT(config_value_valid(st, "round-robin"));
+    EXPECT(!config_value_valid(st, "random"));
+    EXPECT(!config_value_valid(st, ""));
+    EXPECT(!config_value_valid(st, "failover-now"));
+    fflush(stderr);
+    int saved_stderr = dup(STDERR_FILENO);
+    EXPECT(saved_stderr >= 0);
+    FILE *capture = tmpfile();
+    EXPECT(capture != NULL);
+    if (capture && saved_stderr >= 0) {
+        EXPECT(dup2(fileno(capture), STDERR_FILENO) >= 0);
+        int rc = config_load("{\"accounts\": {\"strategy\": \"random\"}}");
+        fflush(stderr);
+        EXPECT(dup2(saved_stderr, STDERR_FILENO) >= 0);
+        close(saved_stderr);
+        EXPECT(rc != 0);
+        rewind(capture);
+        char warn_buf[1024] = {0};
+        size_t nread = fread(warn_buf, 1, sizeof(warn_buf) - 1, capture);
+        warn_buf[nread] = '\0';
+        EXPECT(strstr(warn_buf, "accounts.strategy") != NULL);
+        EXPECT(strstr(warn_buf, "random") != NULL);
+        EXPECT(strstr(warn_buf, "failover") != NULL);
+        EXPECT(strstr(warn_buf, "round-robin") != NULL);
+        fclose(capture);
+    }
+    config_load(NULL);
+}
 int main(void)
 {
     test_load_validation();
@@ -2239,6 +2308,9 @@ int main(void)
     test_scalar_normalization();
     test_typed_getters();
     test_registry_default();
+    test_accounts_strategy_setting();
+    test_null_key_config_value_valid();
+    test_accounts_strategy_validation();
     test_default_on_unset_and_invalid();
     test_env_wins_over_file();
     test_empty_means_unset();

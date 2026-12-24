@@ -163,10 +163,14 @@ struct agent_resumed {
  * recording is enabled, stage the live selection there, append the history to `transcript`,
  * start a due catalog refresh in the background (model_meta_prefetch), and read what the record's
  * tail owes the run. `recorded` is the file's own selection, against which the staged one reads as
- * an override. Call after the provider is final. */
-void agent_session_prepare_resumed(struct agent_session *session, struct provider *provider,
-                                   const char *path, const struct session_meta *recorded,
-                                   struct transcript_log *transcript, struct agent_resumed *out);
+ * an override. Call after the provider is final. Restores `recorded->account` as a non-hard
+ * preferred binding; returns 0 to continue, or -1 without touching the session log when the
+ * saved account is temporarily unavailable (formatting available in the macro below). */
+#define AGENT_RESUME_UNAVAILABLE_ERROR_FMT                                                         \
+    "cannot resume saved account %s: temporarily unavailable — retry resume later"
+int agent_session_prepare_resumed(struct agent_session *session, struct provider *provider,
+                                  const char *path, const struct session_meta *recorded,
+                                  struct transcript_log *transcript, struct agent_resumed *out);
 
 /* Context-window size of the newest request a usage record reports in the model-visible
  * context, or -1 when none reports it. This is the recorded counterpart of a live run's

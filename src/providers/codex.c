@@ -176,7 +176,11 @@ int codex_query_usage(struct provider *provider)
     const char *plan = json_string_value(json_object_get(root, "plan_type"));
     json_t *rate_limit = json_object_get(root, "rate_limit");
 
-    const char *details[] = {codex_auth_session_email(auth->state), plan};
+    /* Account label: email when the credential carries one, else the account id — the id is
+     * authoritative, the email is only a display label. */
+    const char *email = codex_auth_session_email(auth->state);
+    const char *account_id = codex_auth_session_account_id(auth->state);
+    const char *details[] = {email && *email ? email : account_id, plan};
     usage_heading_print("codex", details, 2);
 
     if (rate_limit && !json_is_null(rate_limit)) {

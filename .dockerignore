@@ -1,0 +1,3 @@
+# Dev image copies no source; keep the Docker build context empty and prevent
+# accidental inclusion of local build artifacts or secrets.
+*

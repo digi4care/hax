@@ -113,6 +113,7 @@ sources = files(
     'src/turn.c',
     'src/xalloc.c',
 
+    'src/commands/accounts.c',
     'src/commands/login.c',
     'src/commands/session_cmd.c',
     'src/commands/tasks.c',
@@ -124,6 +125,7 @@ sources = files(
     'src/providers/chat_body.c',
     'src/providers/chat_events.c',
     'src/providers/codex.c',
+    'src/providers/codex_accounts.c',
     'src/providers/codex_auth.c',
     'src/providers/codex_login.c',
     'src/providers/codex_settings.c',

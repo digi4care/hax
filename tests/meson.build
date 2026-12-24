@@ -73,6 +73,7 @@ test_sources = [
     'providers/test_chat_events.c',
     'providers/test_codex.c',
     'providers/test_codex_auth.c',
+    'providers/test_codex_accounts.c',
     'providers/test_codex_login.c',
     'providers/test_codex_settings.c',
     'providers/test_deepseek.c',
@@ -205,6 +206,9 @@ custom_target('symbol_overrides',
 # e2e/test_oneshot.py registers as e2e/oneshot, so `meson test 'e2e/*'` selects the group.
 e2e_scenarios = [
     'md',
+    'repl_accounts',
+    'repl_accounts_codex',
+    'codex_failover',
     'oneshot',
     'repl_compact',
     'repl_complete',

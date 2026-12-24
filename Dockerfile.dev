@@ -1,0 +1,31 @@
+# Dev/build image for hax — NOT a production runtime/deployment image.
+#
+# Provides the toolchain needed to build and test hax in a bind-mounted checkout:
+# C compiler/make, libcurl + jansson dev headers, meson, ninja, pkg-config,
+# Python, tmux, and git (the scripts/install_deps.sh "ci" dependency set).
+#
+# No source or secrets are copied into the image; the repository is mounted at
+# runtime by scripts/docker-dev.sh.
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        git \
+        libcurl4-openssl-dev \
+        libjansson-dev \
+        meson \
+        ninja-build \
+        pkg-config \
+        python3 \
+        tmux \
+    && rm -rf /var/lib/apt/lists/*
+
+# Runtime identity/workdir are supplied by the wrapper (`docker run --user` / -w).
+# /work is only a harmless default when running the image manually.
+WORKDIR /work
+CMD ["bash"]

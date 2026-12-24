@@ -1,0 +1,565 @@
+/* SPDX-License-Identifier: MIT */
+#include "providers/codex_accounts.h"
+
+#include <ctype.h>
+#include <jansson.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "config.h"
+#include "diag.h"
+#include "xalloc.h"
+#include "providers/codex_auth.h"
+
+static char *slice_dup(const char *s, size_t len)
+{
+    char *out = xmalloc(len + 1);
+    memcpy(out, s, len);
+    out[len] = '\0';
+    return out;
+}
+
+void codex_account_cred_free(struct codex_account_cred *cred)
+{
+    free(cred->account_id);
+    free(cred->access_token);
+    free(cred->refresh_token);
+    free(cred->id_token);
+    free(cred->email);
+    memset(cred, 0, sizeof(*cred));
+}
+
+void codex_account_pool_free(struct codex_account_pool *pool)
+{
+    for (size_t i = 0; i < pool->count; i++)
+        codex_account_cred_free(&pool->accounts[i]);
+    free(pool->accounts);
+    memset(pool, 0, sizeof(*pool));
+}
+
+static int cred_from_object(const json_t *object, struct codex_account_cred *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!object)
+        return -1;
+
+    const char *access_token = json_string_value(json_object_get(object, "access_token"));
+    const char *refresh_token = json_string_value(json_object_get(object, "refresh_token"));
+    const char *account_id = json_string_value(json_object_get(object, "account_id"));
+    if (!access_token || !*access_token || !refresh_token || !*refresh_token || !account_id ||
+        !*account_id)
+        return -1;
+
+    out->access_token = xstrdup(access_token);
+    out->refresh_token = xstrdup(refresh_token);
+    out->account_id = xstrdup(account_id);
+    out->disabled = json_is_true(json_object_get(object, "disabled")) ? 1 : 0;
+    out->quota_exhausted = json_is_true(json_object_get(object, "quota_exhausted")) ? 1 : 0;
+    const char *id_token = json_string_value(json_object_get(object, "id_token"));
+    if (id_token && *id_token) {
+        out->id_token = xstrdup(id_token);
+        out->email = codex_jwt_email(id_token);
+    }
+    return 0;
+}
+
+int codex_account_pool_from_entry(const json_t *entry, struct codex_account_pool *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!entry)
+        return -1;
+
+    json_t *array = json_object_get((json_t *)entry, "accounts");
+    if (json_is_array(array)) {
+        size_t listed = json_array_size(array);
+        out->accounts = xcalloc(listed ? listed : 1, sizeof(*out->accounts));
+        for (size_t i = 0; i < listed; i++) {
+            if (cred_from_object(json_array_get(array, i), &out->accounts[out->count]) == 0)
+                out->count++;
+            else
+                codex_account_cred_free(&out->accounts[out->count]);
+        }
+        const char *active = json_string_value(json_object_get(entry, "active_account_id"));
+        if (active) {
+            size_t index = codex_account_pool_index(out, active);
+            if (index == SIZE_MAX) {
+                for (size_t i = 0; i < out->count; i++) {
+                    if (strcmp(out->accounts[i].account_id, active) == 0) {
+                        index = i;
+                        break;
+                    }
+                }
+            }
+            if (index != SIZE_MAX)
+                out->active = index;
+        }
+    } else {
+        out->accounts = xcalloc(1, sizeof(*out->accounts));
+        if (cred_from_object(entry, &out->accounts[0]) == 0)
+            out->count = 1;
+        else
+            codex_account_cred_free(&out->accounts[0]);
+    }
+
+    if (out->count == 0) {
+        free(out->accounts);
+        memset(out, 0, sizeof(*out));
+        return -1;
+    }
+    return 0;
+}
+
+char *codex_account_pool_key(const char *email, const char *account_id)
+{
+    if (!account_id || !*account_id)
+        return NULL;
+    if (email && *email)
+        return xasprintf("%zu:%s|%s", strlen(email), email, account_id);
+    return xstrdup(account_id);
+}
+
+char *codex_account_cred_pool_key(const struct codex_account_cred *cred)
+{
+    return cred ? codex_account_pool_key(cred->email, cred->account_id) : NULL;
+}
+
+char *codex_accounts_object_pool_key(const json_t *account)
+{
+    if (!account)
+        return NULL;
+    const char *account_id = json_string_value(json_object_get(account, "account_id"));
+    const char *id_token = json_string_value(json_object_get(account, "id_token"));
+    char *email = id_token ? codex_jwt_email(id_token) : NULL;
+    char *key = codex_account_pool_key(email, account_id);
+    free(email);
+    return key;
+}
+
+int codex_account_pool_key_parse(const char *key, char **email_out, char **account_id_out)
+{
+    if (email_out)
+        *email_out = NULL;
+    if (account_id_out)
+        *account_id_out = NULL;
+    if (!key || !*key)
+        return -1;
+
+    if (!isdigit((unsigned char)key[0])) {
+        if (account_id_out)
+            *account_id_out = xstrdup(key);
+        return 1;
+    }
+
+    const char *colon = key;
+    while (isdigit((unsigned char)*colon))
+        colon++;
+    if (*colon != ':') {
+        if (account_id_out)
+            *account_id_out = xstrdup(key);
+        return 1;
+    }
+
+    size_t ndigits = (size_t)(colon - key);
+    if (ndigits == 0 || (ndigits > 1 && key[0] == '0'))
+        return -1;
+    size_t len = 0;
+    for (size_t i = 0; i < ndigits; i++) {
+        unsigned digit = (unsigned)(key[i] - '0');
+        if (len > (SIZE_MAX - digit) / 10)
+            return -1;
+        len = len * 10 + digit;
+    }
+    if (len == 0)
+        return -1;
+
+    const char *email = colon + 1;
+    if (strlen(email) < len + 1 || email[len] != '|' || !email[len + 1])
+        return -1;
+
+    if (email_out)
+        *email_out = slice_dup(email, len);
+    if (account_id_out)
+        *account_id_out = xstrdup(email + len + 1);
+    return 0;
+}
+
+size_t codex_account_pool_index(const struct codex_account_pool *pool, const char *pool_key)
+{
+    if (!pool_key || !*pool_key)
+        return SIZE_MAX;
+    for (size_t i = 0; i < pool->count; i++) {
+        char *key = codex_account_cred_pool_key(&pool->accounts[i]);
+        int match = key && strcmp(key, pool_key) == 0;
+        free(key);
+        if (match)
+            return i;
+    }
+    for (size_t i = 0; i < pool->count; i++)
+        if (strcmp(pool->accounts[i].account_id, pool_key) == 0)
+            return i;
+    return SIZE_MAX;
+}
+
+size_t codex_account_pool_next(const struct codex_account_pool *pool, size_t from, size_t exclude)
+{
+    if (pool->count < 2 || from >= pool->count)
+        return SIZE_MAX;
+    for (size_t step = 1; step < pool->count; step++) {
+        size_t index = (from + step) % pool->count;
+        if (index != exclude && !pool->accounts[index].disabled &&
+            !pool->accounts[index].quota_exhausted)
+            return index;
+    }
+    return SIZE_MAX;
+}
+
+static enum codex_rotation_strategy strategy_from_value(const char *key, const char *value)
+{
+    if (value && strcmp(value, "round-robin") == 0)
+        return CODEX_ROTATION_ROUND_ROBIN;
+    if (!config_accounts_strategy_valid(value))
+        hax_warn("invalid value '%s' for %s (expected failover or round-robin)", value ? value : "",
+                 key);
+    return CODEX_ROTATION_FAILOVER;
+}
+
+enum codex_rotation_strategy codex_rotation_strategy_current(void)
+{
+    return strategy_from_value("accounts.strategy", config_str("accounts.strategy"));
+}
+
+enum codex_rotation_strategy codex_rotation_strategy_for(const char *config_prefix)
+{
+    if (config_prefix && *config_prefix) {
+        char *key = xasprintf("%s.accounts.strategy", config_prefix);
+        const json_t *node = config_json_node(key);
+        if (node) {
+            const char *value = json_is_string(node) ? json_string_value(node) : NULL;
+            enum codex_rotation_strategy strategy = strategy_from_value(key, value);
+            free(key);
+            return strategy;
+        }
+        free(key);
+    }
+    return codex_rotation_strategy_current();
+}
+
+enum codex_accounts_action codex_accounts_parse_command(const char *argument, char **target_out,
+                                                        char **error_out)
+{
+    if (target_out)
+        *target_out = NULL;
+    if (error_out)
+        *error_out = NULL;
+
+    const char *start = argument ? argument : "";
+    while (isspace((unsigned char)*start))
+        start++;
+    const char *end = start + strlen(start);
+    while (end > start && isspace((unsigned char)end[-1]))
+        end--;
+
+    if (end == start)
+        return CODEX_ACCOUNTS_LIST;
+
+    const char *verb_end = start;
+    while (verb_end < end && !isspace((unsigned char)*verb_end))
+        verb_end++;
+    size_t verb_len = (size_t)(verb_end - start);
+    const char *rest = verb_end;
+    while (rest < end && isspace((unsigned char)*rest))
+        rest++;
+
+    char *verb = slice_dup(start, verb_len);
+    enum codex_accounts_action action = CODEX_ACCOUNTS_INVALID;
+    if (strcmp(verb, "list") == 0) {
+        action = CODEX_ACCOUNTS_LIST;
+    } else if (strcmp(verb, "add") == 0) {
+        action = CODEX_ACCOUNTS_ADD;
+    } else if (strcmp(verb, "unpin") == 0) {
+        action = CODEX_ACCOUNTS_UNPIN;
+    } else if (strcmp(verb, "remove") == 0 || strcmp(verb, "pin") == 0) {
+        int is_remove = verb[0] == 'r';
+        if (rest == end) {
+            if (error_out)
+                *error_out =
+                    xstrdup(is_remove ? "/accounts remove needs an account — see /accounts list"
+                                      : "/accounts pin needs an account — see /accounts list");
+        } else {
+            if (target_out)
+                *target_out = slice_dup(rest, (size_t)(end - rest));
+            action = is_remove ? CODEX_ACCOUNTS_REMOVE : CODEX_ACCOUNTS_PIN;
+        }
+    } else if (error_out) {
+        *error_out = xasprintf("unknown /accounts action '%s' — use list, add, remove "
+                               "<account>, pin <account>, or unpin",
+                               verb);
+    }
+    free(verb);
+    return action;
+}
+
+int codex_accounts_resolve_target(const json_t *entry, const char *target, char **pool_key_out,
+                                  char **error_out)
+{
+    if (pool_key_out)
+        *pool_key_out = NULL;
+    if (error_out)
+        *error_out = NULL;
+    if (!entry || !target || !*target) {
+        if (error_out)
+            *error_out =
+                xasprintf("no codex account '%s' — see /accounts list", target ? target : "");
+        return -1;
+    }
+
+    struct codex_account_pool pool = {0};
+    if (codex_account_pool_from_entry(entry, &pool) != 0) {
+        if (error_out)
+            *error_out = xasprintf("no codex account '%s' — see /accounts list", target);
+        return -1;
+    }
+
+    size_t *found = xcalloc(pool.count, sizeof(*found));
+    size_t nfound = 0;
+
+    for (size_t i = 0; i < pool.count; i++) {
+        char *key = codex_account_cred_pool_key(&pool.accounts[i]);
+        int match = strcmp(key, target) == 0;
+        free(key);
+        if (match) {
+            found[0] = i;
+            nfound = 1;
+            break;
+        }
+    }
+    if (nfound == 0) {
+        for (size_t i = 0; i < pool.count; i++)
+            if (pool.accounts[i].email && strcmp(pool.accounts[i].email, target) == 0)
+                found[nfound++] = i;
+    }
+    if (nfound == 0) {
+        for (size_t i = 0; i < pool.count; i++)
+            if (strcmp(pool.accounts[i].account_id, target) == 0)
+                found[nfound++] = i;
+    }
+
+    int rc = -1;
+    if (nfound == 1) {
+        if (pool_key_out)
+            *pool_key_out = codex_account_cred_pool_key(&pool.accounts[found[0]]);
+        rc = 0;
+    } else if (nfound == 0) {
+        if (error_out)
+            *error_out = xasprintf("no codex account '%s' — see /accounts list", target);
+    } else {
+        char *list = codex_account_cred_pool_key(&pool.accounts[found[0]]);
+        for (size_t i = 1; i < nfound; i++) {
+            char *key = codex_account_cred_pool_key(&pool.accounts[found[i]]);
+            char *next = xasprintf("%s, %s", list, key);
+            free(key);
+            free(list);
+            list = next;
+        }
+        if (error_out)
+            *error_out = xasprintf("ambiguous codex account '%s' — use one of these pool keys: %s",
+                                   target, list);
+        free(list);
+    }
+
+    free(found);
+    codex_account_pool_free(&pool);
+    return rc;
+}
+
+json_t *codex_accounts_entry_find(json_t *entry, const char *account_id)
+{
+    if (!entry || !account_id || !*account_id)
+        return NULL;
+
+    json_t *array = json_object_get(entry, "accounts");
+    if (json_is_array(array)) {
+        for (size_t i = 0; i < json_array_size(array); i++) {
+            json_t *account = json_array_get(array, i);
+            char *key = codex_accounts_object_pool_key(account);
+            int match = key && strcmp(key, account_id) == 0;
+            free(key);
+            if (match)
+                return account;
+        }
+        for (size_t i = 0; i < json_array_size(array); i++) {
+            json_t *account = json_array_get(array, i);
+            const char *id = json_string_value(json_object_get(account, "account_id"));
+            if (id && strcmp(id, account_id) == 0)
+                return account;
+        }
+        return NULL;
+    }
+
+    char *key = codex_accounts_object_pool_key(entry);
+    int key_match = key && strcmp(key, account_id) == 0;
+    free(key);
+    const char *id = json_string_value(json_object_get(entry, "account_id"));
+    return key_match || (id && strcmp(id, account_id) == 0) ? entry : NULL;
+}
+
+void codex_accounts_entry_migrate(json_t *entry)
+{
+    if (!entry || json_is_array(json_object_get(entry, "accounts")))
+        return;
+
+    const char *legacy_id = json_string_value(json_object_get(entry, "account_id"));
+    json_t *array = json_array();
+    if (legacy_id && *legacy_id) {
+        json_t *account = json_object();
+        static const char *const FIELDS[] = {"account_id", "access_token", "refresh_token",
+                                             "id_token"};
+        for (size_t i = 0; i < sizeof(FIELDS) / sizeof(FIELDS[0]); i++) {
+            json_t *value = json_object_get(entry, FIELDS[i]);
+            if (value)
+                json_object_set(account, FIELDS[i], value);
+        }
+        json_array_append_new(array, account);
+        char *key = codex_accounts_object_pool_key(account);
+        if (key)
+            json_object_set_new(entry, "active_account_id", json_string(key));
+        free(key);
+    } else {
+        json_object_del(entry, "active_account_id");
+    }
+    static const char *const FIELDS[] = {"account_id", "access_token", "refresh_token", "id_token"};
+    for (size_t i = 0; i < sizeof(FIELDS) / sizeof(FIELDS[0]); i++)
+        json_object_del(entry, FIELDS[i]);
+    json_object_set_new(entry, "accounts", array);
+}
+
+json_t *codex_accounts_entry_upsert(json_t *entry, const json_t *account)
+{
+    json_t *result = entry ? json_deep_copy(entry) : json_object();
+    if (!result)
+        return NULL;
+    codex_accounts_entry_migrate(result);
+
+    char *pool_key = codex_accounts_object_pool_key(account);
+    if (!pool_key) {
+        json_decref(result);
+        return NULL;
+    }
+    json_t *array = json_object_get(result, "accounts");
+    for (size_t i = json_array_size(array); i > 0; i--) {
+        json_t *item = json_array_get(array, i - 1);
+        const char *item_id = json_string_value(json_object_get(item, "account_id"));
+        if (!item_id || !*item_id)
+            json_array_remove(array, i - 1);
+    }
+    json_t *existing = NULL;
+    for (size_t i = 0; i < json_array_size(array); i++) {
+        json_t *candidate = json_array_get(array, i);
+        char *key = codex_accounts_object_pool_key(candidate);
+        int match = key && strcmp(key, pool_key) == 0;
+        free(key);
+        if (match) {
+            existing = candidate;
+            break;
+        }
+    }
+    if (!existing) {
+        existing = json_object();
+        json_array_append_new(array, existing);
+    }
+
+    static const char *const FIELDS[] = {"account_id", "access_token", "refresh_token", "id_token"};
+    for (size_t i = 0; i < sizeof(FIELDS) / sizeof(FIELDS[0]); i++) {
+        const char *value = json_string_value(json_object_get(account, FIELDS[i]));
+        if (value && *value)
+            json_object_set_new(existing, FIELDS[i], json_string(value));
+        else
+            json_object_del(existing, FIELDS[i]);
+    }
+    json_object_set_new(result, "active_account_id", json_string(pool_key));
+    free(pool_key);
+    return result;
+}
+
+json_t *codex_accounts_entry_remove(json_t *entry, const char *account_id)
+{
+    if (!entry || !account_id)
+        return entry ? json_incref(entry) : NULL;
+
+    json_t *array = json_object_get(entry, "accounts");
+    if (!json_is_array(array)) {
+        json_t *found = codex_accounts_entry_find(entry, account_id);
+        return found ? NULL : json_incref(entry);
+    }
+
+    size_t match_index = SIZE_MAX;
+    for (size_t i = 0; i < json_array_size(array); i++) {
+        char *key = codex_accounts_object_pool_key(json_array_get(array, i));
+        int match = key && strcmp(key, account_id) == 0;
+        free(key);
+        if (match) {
+            match_index = i;
+            break;
+        }
+    }
+    if (match_index == SIZE_MAX) {
+        for (size_t i = 0; i < json_array_size(array); i++) {
+            const char *id =
+                json_string_value(json_object_get(json_array_get(array, i), "account_id"));
+            if (id && strcmp(id, account_id) == 0) {
+                match_index = i;
+                break;
+            }
+        }
+    }
+    if (match_index == SIZE_MAX)
+        return json_incref(entry);
+
+    json_t *result = json_deep_copy(entry);
+    if (!result)
+        return NULL;
+    json_t *result_array = json_object_get(result, "accounts");
+    json_array_remove(result_array, match_index);
+    if (json_array_size(result_array) == 0) {
+        json_decref(result);
+        return NULL;
+    }
+
+    const char *active = json_string_value(json_object_get(result, "active_account_id"));
+    size_t active_index = SIZE_MAX;
+    for (size_t i = 0; i < json_array_size(result_array); i++) {
+        json_t *item = json_array_get(result_array, i);
+        char *key = codex_accounts_object_pool_key(item);
+        const char *id = json_string_value(json_object_get(item, "account_id"));
+        int match = (key && active && strcmp(key, active) == 0) ||
+                    (id && active && strcmp(id, active) == 0);
+        free(key);
+        if (match) {
+            active_index = i;
+            break;
+        }
+    }
+    size_t chosen = active_index != SIZE_MAX ? active_index : 0;
+    char *chosen_key = codex_accounts_object_pool_key(json_array_get(result_array, chosen));
+    if (chosen_key) {
+        json_object_set_new(result, "active_account_id", json_string(chosen_key));
+        free(chosen_key);
+    }
+    return result;
+}
+
+int codex_accounts_entry_set_active(json_t *entry, const char *account_id)
+{
+    json_t *found = codex_accounts_entry_find(entry, account_id);
+    if (!found)
+        return -1;
+    char *key = codex_accounts_object_pool_key(found);
+    if (!key)
+        return -1;
+    codex_accounts_entry_migrate(entry);
+    json_object_set_new(entry, "active_account_id", json_string(key));
+    free(key);
+    return 0;
+}

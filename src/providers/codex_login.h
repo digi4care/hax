@@ -17,9 +17,21 @@
  * printed), 1 on user cancellation, -1 on failure (reported). */
 int codex_login_run(void);
 
-/* Remove the stored login, revoking the refresh token best-effort. Returns 1 when a login was
- * removed, 0 when none was stored, -1 on failure (reported). */
+/* Parse `/logout` arguments. Returns 0 with optional owned `*provider_out` (NULL when absent).
+ * Returns -1 with owned `*error_out` and no side effects on `--all` (any position), unknown
+ * flags, or extra positional arguments. */
+int codex_logout_parse_args(const char *argument, char **provider_out, char **error_out);
+
+/* Remove only the active stored credential, revoking its refresh token best-effort; a remaining
+ * pool account becomes active, and the entry is deleted only when its last credential leaves.
+ * Returns 1 when a login was removed, 0 when none was stored, -1 on failure (reported). */
 int codex_logout_run(void);
+
+/* Revoke a refresh token server-side, best-effort, after its credential was already removed
+ * locally (/logout, /accounts remove): local removal must work offline, so a failed revocation
+ * is reported, not fatal. `busy_label` feeds the progress spinner. Returns 0 when the endpoint
+ * acknowledged the revocation. */
+int codex_login_revoke_refresh_token(const char *refresh_token, const char *busy_label);
 
 enum codex_refresh_result {
     CODEX_REFRESH_FRESH,     /* `auth` is usable, possibly updated in place */

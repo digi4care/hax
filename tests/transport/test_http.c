@@ -428,6 +428,121 @@ static void test_post_empty_body_is_null(void)
     free(body);
 }
 
+static void test_sse_header_capture(void)
+{
+    /* exact marker + error_body + retry-after */
+    {
+        struct loopback server = {
+            .response = "HTTP/1.1 429 Too Many Requests\r\n"
+                        "x-codex-rate-limit-reached-type: workspace_owner_usage_limit_reached\r\n"
+                        "Retry-After: 2\r\nContent-Length: 39\r\nConnection: close\r\n\r\n"
+                        "{\"error\":{\"code\":\"insufficient_quota\"}}",
+        };
+        int port = loopback_start(&server);
+        EXPECT(port > 0);
+        if (port <= 0)
+            return;
+        char url[64];
+        make_url(url, sizeof(url), port);
+        struct http_response response;
+        int result = http_sse_post(url, NULL, "{}", 2, 2, NULL, NULL, NULL, NULL, &response);
+        loopback_stop(&server);
+        EXPECT(result == 0);
+        EXPECT(response.status == 429);
+        EXPECT_STR_EQ(response.rate_limit_reached_type, "workspace_owner_usage_limit_reached");
+        EXPECT(response.retry_after_ms == 2000);
+        EXPECT_STR_EQ(response.error_body, "{\"error\":{\"code\":\"insufficient_quota\"}}");
+        free(response.error_body);
+    }
+    /* 64-byte marker starting with valid marker not truncated */
+    {
+        char resp[512];
+        snprintf(resp, sizeof(resp),
+                 "HTTP/1.1 429 Too Many Requests\r\n"
+                 "x-codex-rate-limit-reached-type: workspace_owner_usage_limit_reached%s\r\n"
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        struct loopback server = {.response = resp};
+        int port = loopback_start(&server);
+        EXPECT(port > 0);
+        if (port <= 0)
+            return;
+        char url[64];
+        make_url(url, sizeof(url), port);
+        struct http_response response;
+        int result = http_sse_post(url, NULL, "{}", 2, 2, NULL, NULL, NULL, NULL, &response);
+        loopback_stop(&server);
+        EXPECT(result == 0);
+        /* >63 bytes => empty, not truncated into valid marker */
+        EXPECT_STR_EQ(response.rate_limit_reached_type, "");
+        free(response.error_body);
+    }
+    /* mixed-case header name + OWS trim */
+    {
+        struct loopback server = {
+            .response =
+                "HTTP/1.1 429 Too Many Requests\r\n"
+                "X-Codex-Rate-Limit-Reached-Type:   workspace_member_usage_limit_reached   \r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n",
+        };
+        int port = loopback_start(&server);
+        EXPECT(port > 0);
+        if (port <= 0)
+            return;
+        char url[64];
+        make_url(url, sizeof(url), port);
+        struct http_response response;
+        int result = http_sse_post(url, NULL, "{}", 2, 2, NULL, NULL, NULL, NULL, &response);
+        loopback_stop(&server);
+        EXPECT(result == 0);
+        EXPECT_STR_EQ(response.rate_limit_reached_type, "workspace_member_usage_limit_reached");
+        free(response.error_body);
+    }
+    /* missing header -> empty string */
+    {
+        struct loopback server = {
+            .response =
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        };
+        int port = loopback_start(&server);
+        EXPECT(port > 0);
+        if (port <= 0)
+            return;
+        char url[64];
+        make_url(url, sizeof(url), port);
+        struct http_response response;
+        int result = http_sse_post(url, NULL, "{}", 2, 2, NULL, NULL, NULL, NULL, &response);
+        loopback_stop(&server);
+        EXPECT(result == 0);
+        EXPECT_STR_EQ(response.rate_limit_reached_type, "");
+        free(response.error_body);
+    }
+    /* >63 byte marker -> empty string */
+    {
+        char marker[80];
+        memset(marker, 'a', 70);
+        marker[70] = '\0';
+        char resp[256];
+        snprintf(resp, sizeof(resp),
+                 "HTTP/1.1 429 Too Many Requests\r\n"
+                 "x-codex-rate-limit-reached-type: %s\r\n"
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                 marker);
+        struct loopback server = {.response = resp};
+        int port = loopback_start(&server);
+        EXPECT(port > 0);
+        if (port <= 0)
+            return;
+        char url[64];
+        make_url(url, sizeof(url), port);
+        struct http_response response;
+        int result = http_sse_post(url, NULL, "{}", 2, 2, NULL, NULL, NULL, NULL, &response);
+        loopback_stop(&server);
+        EXPECT(result == 0);
+        EXPECT_STR_EQ(response.rate_limit_reached_type, "");
+        free(response.error_body);
+    }
+}
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -444,5 +559,6 @@ int main(void)
     test_idle_transfer_cancels_quickly();
     test_sse_cancel_on_final_chunk();
     test_cancel_before_start_never_connects();
+    test_sse_header_capture();
     T_REPORT();
 }

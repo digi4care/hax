@@ -39,6 +39,7 @@ struct sse_request_state {
     struct transfer_tick tick;
     CURL *curl; /* borrowed; needed to classify body bytes by response status */
     long retry_after_ms;
+    char rate_limit_reached_type[64];
 };
 
 struct buffered_request_state {
@@ -213,9 +214,27 @@ static long parse_retry_after_ms(const char *value, size_t len)
     return (long)(retry_at - now) * 1000;
 }
 
+static void capture_rate_limit_marker(char *value, size_t len, char *out, size_t out_size)
+{
+    while (len > 0 && (*value == ' ' || *value == '\t')) {
+        value++;
+        len--;
+    }
+    while (len > 0 && (value[len - 1] == ' ' || value[len - 1] == '\t' || value[len - 1] == '\r' ||
+                       value[len - 1] == '\n'))
+        len--;
+    out[0] = '\0';
+    /* Never truncate an oversized value into a valid marker. */
+    if (len == 0 || len >= out_size)
+        return;
+    memcpy(out, value, len);
+    out[len] = '\0';
+}
+
 static size_t capture_sse_header(char *data, size_t size, size_t count, void *user)
 {
     static const char retry_after[] = "Retry-After:";
+    static const char marker[] = "x-codex-rate-limit-reached-type:";
     struct sse_request_state *state = user;
     size_t len = size * count;
 
@@ -225,6 +244,10 @@ static size_t capture_sse_header(char *data, size_t size, size_t count, void *us
             parse_retry_after_ms(data + sizeof(retry_after) - 1, len - (sizeof(retry_after) - 1));
         if (delay_ms > 0)
             state->retry_after_ms = delay_ms;
+    } else if (len >= sizeof(marker) - 1 && strncasecmp(data, marker, sizeof(marker) - 1) == 0) {
+        capture_rate_limit_marker(data + sizeof(marker) - 1, len - (sizeof(marker) - 1),
+                                  state->rate_limit_reached_type,
+                                  sizeof(state->rate_limit_reached_type));
     }
     return len;
 }
@@ -316,6 +339,8 @@ int http_sse_post(const char *url, const char *const *headers, const char *body,
 
     response->status = status;
     response->retry_after_ms = state.retry_after_ms;
+    memcpy(response->rate_limit_reached_type, state.rate_limit_reached_type,
+           sizeof(response->rate_limit_reached_type));
     if (state.tick.cancelled) {
         response->cancelled = 1;
     } else if (result != CURLE_OK) {

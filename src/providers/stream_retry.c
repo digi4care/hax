@@ -14,12 +14,17 @@
 int stream_retry_run(const struct stream_retry *request, stream_cb callback, void *callback_user,
                      http_tick_cb tick, void *tick_user)
 {
+    /* Pool sources mark each exhausted credential in memory so a pass never revisits one; this
+     * cap also bounds a misbehaving source that switches forever without consuming retries. */
+    const unsigned max_failovers = 64;
+    unsigned failovers = 0;
     struct retry_policy policy = retry_policy_default();
     struct http_response response = {0};
     int parser_live = 0;
     int result = -1;
+    int attempt = 0;
 
-    for (int attempt = 0; attempt < policy.max_attempts; attempt++) {
+    for (;;) {
         memset(&response, 0, sizeof(response));
         request->parser_init(request->ctx, callback, callback_user);
         parser_live = 1;
@@ -36,7 +41,6 @@ int stream_retry_run(const struct stream_retry *request, stream_cb callback, voi
             response.error_body = NULL;
             request->parser_free(request->ctx);
             parser_live = 0;
-            attempt--;
             continue;
         }
 
@@ -45,6 +49,33 @@ int stream_retry_run(const struct stream_retry *request, stream_cb callback, voi
          * is retried like any transient failure. */
         int died_midstream = response.status >= 200 && response.status < 300 &&
                              request->parser_complete && !request->parser_complete(request->ctx);
+        struct http_quota_evidence evidence = {
+            .status = response.status,
+            .died_midstream = died_midstream,
+            .rate_limit_marker =
+                response.rate_limit_reached_type[0] ? response.rate_limit_reached_type : NULL,
+            .error_body = response.error_body,
+        };
+        if (!response.cancelled && request->failover && failovers < max_failovers &&
+            request->failover(request->ctx, &evidence, tick, tick_user)) {
+            failovers++;
+            free(response.error_body);
+            response.error_body = NULL;
+            request->parser_free(request->ctx);
+            parser_live = 0;
+            continue;
+        }
+        /* A pool whose credentials are all quota-exhausted has nothing left to retry on this
+         * account either — surface its terminal summary without spending transport retries. */
+        if (!response.cancelled && !died_midstream && response.status == 429 &&
+            request->error_message) {
+            char *terminal =
+                request->error_message(request->ctx, response.status, response.error_body);
+            if (terminal) {
+                free(terminal);
+                break;
+            }
+        }
         if (response.cancelled ||
             (!died_midstream &&
              !retry_should_attempt(result, response.status, response.error_body)) ||
@@ -71,6 +102,7 @@ int stream_retry_run(const struct stream_retry *request, stream_cb callback, voi
         response.error_body = NULL;
         request->parser_free(request->ctx);
         parser_live = 0;
+        attempt++;
 
         if (retry_sleep_with_tick(delay_ms, tick, tick_user)) {
             response.cancelled = 1;

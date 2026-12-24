@@ -288,7 +288,8 @@ int agent_session_resync_effort(struct agent_session *session, struct provider *
     session->effort = effort;
     export_selection(provider, session);
     session_log_set_meta(log, agent_provider_log_name(provider), session->model,
-                         session->model_label, session->effort, config_str("preset"));
+                         session->model_label, session->effort, config_str("preset"),
+                         provider_account_id(provider));
     return 1;
 }
 
@@ -552,22 +553,33 @@ long agent_session_context_estimate(const struct agent_session *session)
     return tokens + items_token_estimate(window.items + at + 1, window.n_items - at - 1);
 }
 
-void agent_session_prepare_resumed(struct agent_session *session, struct provider *provider,
-                                   const char *path, const struct session_meta *recorded,
-                                   struct transcript_log *transcript, struct agent_resumed *out)
+int agent_session_prepare_resumed(struct agent_session *session, struct provider *provider,
+                                  const char *path, const struct session_meta *recorded,
+                                  struct transcript_log *transcript, struct agent_resumed *out)
 {
     memset(out, 0, sizeof(*out));
+    /* A recorded account is a preferred start, not a hard pin: failover may move serving later,
+     * but a temporarily unreachable saved credential fails closed before touching the log. */
+    if (recorded->account && *recorded->account) {
+        enum provider_preferred_result pref =
+            provider_set_preferred_account(provider, recorded->account);
+        if (pref == PROVIDER_PREFERRED_UNAVAILABLE)
+            return -1;
+    }
     if (agent_recording_enabled(provider))
-        out->session_log = session_log_resume(path, recorded->provider, recorded->model,
-                                              recorded->effort, recorded->preset, session->n_items);
+        out->session_log =
+            session_log_resume(path, recorded->provider, recorded->model, recorded->effort,
+                               recorded->preset, recorded->account, session->n_items);
     /* Staged until the next append, so an unused override leaves the file as recorded. */
     session_log_set_meta(out->session_log, agent_provider_log_name(provider), session->model,
-                         session->model_label, session->effort, config_str("preset"));
+                         session->model_label, session->effort, config_str("preset"),
+                         provider_account_id(provider));
     transcript_log_append(transcript, session->items, session->n_items);
     /* Nothing here waits for metadata, but a due catalog refresh can run while the resumed prompt
      * sits idle instead of holding up the first send. */
     model_meta_prefetch(provider);
     out->tail = agent_session_resume_tail(session);
+    return 0;
 }
 
 /* An ordinary session then stores nothing extra, while a renamed provider or a gguf path still

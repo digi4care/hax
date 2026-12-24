@@ -3,14 +3,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/stat.h>
 
+#include "config.h"
 #include "cred_store.h"
 #include "harness.h"
+#include "provider.h"
 #include "xalloc.h"
+#include "providers/codex_accounts.h"
 #include "providers/codex_auth.h"
 #include "providers/http_provider.h"
+#include "system/fs.h"
 #include "text/base64.h"
+#include "transport/http.h"
 
 /* Build a JWT whose payload is `claims`; the header and signature are never inspected. */
 static char *make_jwt(const char *claims)
@@ -443,6 +449,641 @@ static void test_status_reasons(void)
     EXPECT_STR_EQ(codex_auth_status_reason(CODEX_AUTH_BAD_JSON), "auth.json not valid JSON");
 }
 
+static void test_classify_quota_matrix(void)
+{
+    struct http_quota_evidence e;
+    /* T-CL-01: owner marker + 429 + body code -> eligible */
+    memset(&e, 0, sizeof(e));
+    e.status = 429;
+    e.rate_limit_marker = "workspace_owner_usage_limit_reached";
+    e.error_body = "{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"limit\"}}";
+    EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_CREDENTIAL_ELIGIBLE);
+
+    /* T-CL-02: member marker, NULL body */
+    memset(&e, 0, sizeof(e));
+    e.status = 429;
+    e.rate_limit_marker = "workspace_member_usage_limit_reached";
+    e.error_body = NULL;
+    EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_CREDENTIAL_ELIGIBLE);
+
+    /* T-CL-02 with empty body */
+    memset(&e, 0, sizeof(e));
+    e.status = 429;
+    e.rate_limit_marker = "workspace_member_usage_limit_reached";
+    e.error_body = "";
+    EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_CREDENTIAL_ELIGIBLE);
+
+    /* T-CL-03/04: credits depleted markers -> not eligible */
+    const char *credits[] = {"workspace_owner_credits_depleted",
+                             "workspace_member_credits_depleted"};
+    for (int i = 0; i < 2; i++) {
+        memset(&e, 0, sizeof(e));
+        e.status = 429;
+        e.rate_limit_marker = credits[i];
+        e.error_body = "{\"error\":{\"code\":\"workspace_owner_credits_depleted\"}}";
+        EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+    }
+
+    /* T-CL-05: rate_limit_reached / rate_limit_exceeded / slow_down markers */
+    const char *rl[] = {"rate_limit_reached", "rate_limit_exceeded", "slow_down"};
+    for (int i = 0; i < 3; i++) {
+        memset(&e, 0, sizeof(e));
+        e.status = 429;
+        e.rate_limit_marker = rl[i];
+        e.error_body = "{\"error\":{\"code\":\"rate_limit_exceeded\"}}";
+        EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+    }
+
+    /* T-CL-06..09: absent marker with body codes */
+    const char *codes[] = {"insufficient_quota",           "quota_exceeded",
+                           "usage_not_included",           "organization_spend_limit_exceeded",
+                           "project_spend_limit_exceeded", "organization_usage_limit_exceeded",
+                           "credit_balance_exhausted"};
+    for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "{\"error\":{\"code\":\"%s\"}}", codes[i]);
+        memset(&e, 0, sizeof(e));
+        e.status = 429;
+        e.rate_limit_marker = NULL;
+        e.error_body = buf;
+        EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+    }
+
+    /* T-CL-09: generic messages */
+    const char *msgs[] = {"rate limited", "You exceeded your current quota"};
+    for (int i = 0; i < 2; i++) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "{\"error\":{\"message\":\"%s\"}}", msgs[i]);
+        memset(&e, 0, sizeof(e));
+        e.status = 429;
+        e.rate_limit_marker = NULL;
+        e.error_body = buf;
+        EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+    }
+
+    /* T-CL-10: unknown header marker with matching body code -> not eligible */
+    memset(&e, 0, sizeof(e));
+    e.status = 429;
+    e.rate_limit_marker = "unknown_future_marker";
+    e.error_body = "{\"error\":{\"code\":\"workspace_owner_usage_limit_reached\"}}";
+    EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+
+    /* T-CL-11: every shared/org/project/balance code */
+    const char *codes2[] = {"organization_spend_limit_exceeded", "project_spend_limit_exceeded",
+                            "organization_usage_limit_exceeded", "credit_balance_exhausted"};
+    for (size_t i = 0; i < sizeof(codes2) / sizeof(codes2[0]); i++) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "{\"error\":{\"code\":\"%s\"}}", codes2[i]);
+        memset(&e, 0, sizeof(e));
+        e.status = 429;
+        e.rate_limit_marker = NULL;
+        e.error_body = buf;
+        EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+    }
+
+    /* T-CL-12: malformed JSON / empty body */
+    memset(&e, 0, sizeof(e));
+    e.status = 429;
+    e.rate_limit_marker = NULL;
+    e.error_body = "{\"error\":";
+    EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+    memset(&e, 0, sizeof(e));
+    e.status = 429;
+    e.rate_limit_marker = NULL;
+    e.error_body = "";
+    EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+
+    /* Isolation: matching error.type / error.message mentioning quota still not eligible */
+    memset(&e, 0, sizeof(e));
+    e.status = 429;
+    e.rate_limit_marker = NULL;
+    e.error_body = "{\"error\":{\"type\":\"insufficient_quota\",\"message\":\"quota exceeded\"}}";
+    EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+
+    /* T-CL-13: every status with allow-listed marker -> not eligible */
+    int statuses[] = {401, 403, 400, 404, 408, 422, 500, 502, 503};
+    for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
+        memset(&e, 0, sizeof(e));
+        e.status = statuses[i];
+        e.rate_limit_marker = "workspace_owner_usage_limit_reached";
+        e.error_body = NULL;
+        EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+    }
+
+    /* T-CL-14/15: status 0 */
+    memset(&e, 0, sizeof(e));
+    e.status = 0;
+    e.died_midstream = 0;
+    e.rate_limit_marker = NULL;
+    e.error_body = NULL;
+    EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+    memset(&e, 0, sizeof(e));
+    e.status = 0;
+    e.died_midstream = 1;
+    EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+
+    /* T-CL-16: 200 with died_midstream=1 */
+    memset(&e, 0, sizeof(e));
+    e.status = 200;
+    e.died_midstream = 1;
+    e.rate_limit_marker = "workspace_owner_usage_limit_reached";
+    EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+
+    /* T-CL-17: 401/403 null marker */
+    memset(&e, 0, sizeof(e));
+    e.status = 401;
+    e.rate_limit_marker = NULL;
+    e.error_body = "{\"error\":{\"code\":\"invalid_api_key\"}}";
+    EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+    memset(&e, 0, sizeof(e));
+    e.status = 403;
+    e.rate_limit_marker = NULL;
+    e.error_body = "{\"error\":{\"code\":\"invalid_api_key\"}}";
+    EXPECT(codex_classify_quota(&e) == CODEX_QUOTA_NOT_ELIGIBLE);
+
+    /* NULL evidence */
+    EXPECT(codex_classify_quota(NULL) == CODEX_QUOTA_NOT_ELIGIBLE);
+}
+
+static void test_route_failover_enabled(void)
+{
+    EXPECT(codex_route_quota_failover_enabled("codex") == 1);
+    const char *disabled[] = {"openai",      "my-openai", "my-anthropic", "anthropic",
+                              "gemini",      "deepseek",  "openrouter",   "opencode-zen",
+                              "opencode-go", "llamacpp",  "ollama",       "mock",
+                              NULL};
+    for (int i = 0; disabled[i]; i++) {
+        EXPECT(codex_route_quota_failover_enabled(disabled[i]) == 0);
+    }
+    EXPECT(codex_route_quota_failover_enabled(NULL) == 0);
+}
+static void seed_pool(const char *const emails[], const char *const acct_ids[], size_t count,
+                      long exp_delta, char **keys_out)
+{
+    json_t *entry = NULL;
+    for (size_t i = 0; i < count; i++) {
+        long long exp_at = time(NULL);
+        exp_at += exp_delta;
+        char *claims = xasprintf("{\"email\":\"%s\",\"exp\":%lld}", emails[i], exp_at);
+        char *jwt = make_jwt(claims);
+        char *rt = xasprintf("rt-%s", emails[i]);
+        json_t *acct = json_pack("{s:s, s:s, s:s, s:s}", "access_token", jwt, "refresh_token", rt,
+                                 "account_id", acct_ids[i], "id_token", jwt);
+        json_t *next = codex_accounts_entry_upsert(entry, acct);
+        EXPECT(next != NULL);
+        json_decref(entry);
+        json_decref(acct);
+        entry = next;
+        free(claims);
+        free(jwt);
+        free(rt);
+        if (keys_out)
+            keys_out[i] = codex_account_pool_key(emails[i], acct_ids[i]);
+    }
+    char *active_key = codex_account_pool_key(emails[0], acct_ids[0]);
+    if (entry)
+        EXPECT(codex_accounts_entry_set_active(entry, active_key) == 0);
+    free(active_key);
+    EXPECT(entry && cred_store_set("codex", entry) == 0);
+    json_decref(entry);
+}
+
+static struct http_auth_source open_codex_source(void)
+{
+    struct http_auth_source src;
+    memset(&src, 0, sizeof(src));
+    EXPECT(codex_auth_source(NULL, &src) == 0);
+    return src;
+}
+
+static void close_codex_source(struct http_auth_source *src)
+{
+    src->ops->destroy(src->state);
+    cred_store_delete("codex");
+    config_set_override("accounts.strategy", NULL);
+    unsetenv("HTTPS_PROXY");
+    unsetenv("https_proxy");
+}
+
+static int serving_acct_is(struct http_auth_source *src, const char *acct_id)
+{
+    char *want = xasprintf("chatgpt-account-id: %s", acct_id);
+    char **h = src->ops->headers(src->state, "sess", 1);
+    int ok = headers_contain(h, want);
+    string_array_free(h);
+    free(want);
+    return ok;
+}
+
+/* T-FO-01: marker 429 rotates A -> B -> C once each, then reports terminal pool exhaustion
+ * without mutating store active_account_id or file bytes, and keeps account_pin (D4). */
+static void test_failover_marker_switch_and_exhaustion(void)
+{
+    auth_home();
+    const char *emails[] = {"a@example.com", "b@example.com", "c@example.com"};
+    const char *ids[] = {"W_a", "W_b", "W_c"};
+    char *keys[3] = {0};
+    seed_pool(emails, ids, 3, 3600, keys);
+    char *path = cred_store_file_path();
+    char *before = fs_read_file(path, NULL);
+    EXPECT(before != NULL);
+
+    struct http_auth_source src = open_codex_source();
+    struct http_quota_evidence ev = {.status = 429,
+                                     .rate_limit_marker = "workspace_owner_usage_limit_reached"};
+    EXPECT(serving_acct_is(&src, "W_a"));
+    EXPECT_STR_EQ(src.ops->account_id(src.state), keys[0]);
+
+    EXPECT(src.ops->failover(src.state, &ev, NULL, NULL) == 1);
+    EXPECT(serving_acct_is(&src, "W_b") && !serving_acct_is(&src, "W_a"));
+    EXPECT_STR_EQ(src.ops->account_id(src.state), keys[0]);
+    char *notice = src.ops->take_notice(src.state);
+    EXPECT(notice && strstr(notice, "codex: switched to account b@example.com") != NULL);
+    free(notice);
+    EXPECT(src.ops->take_notice(src.state) == NULL);
+
+    EXPECT(src.ops->failover(src.state, &ev, NULL, NULL) == 1);
+    EXPECT(serving_acct_is(&src, "W_c") && !serving_acct_is(&src, "W_b"));
+    notice = src.ops->take_notice(src.state);
+    EXPECT(notice && strstr(notice, "codex: switched to account c@example.com") != NULL);
+    free(notice);
+
+    EXPECT(src.ops->failover(src.state, &ev, NULL, NULL) == 0);
+    EXPECT(serving_acct_is(&src, "W_c"));
+    EXPECT(src.ops->take_notice(src.state) == NULL);
+    char *err = src.ops->error_message(src.state, 429, NULL);
+    EXPECT_STR_EQ(err,
+                  "codex: all pool accounts are quota-exhausted or unavailable — retry later or "
+                  "run /accounts");
+    free(err);
+
+    char *after = fs_read_file(path, NULL);
+    EXPECT(before && after && strcmp(before, after) == 0);
+    free(before);
+    free(after);
+    free(path);
+    json_t *store_entry = cred_store_get("codex");
+    EXPECT(store_entry &&
+           strcmp(json_string_value(json_object_get(store_entry, "active_account_id")), keys[0]) ==
+               0);
+    json_decref(store_entry);
+    for (int i = 0; i < 3; i++)
+        free(keys[i]);
+    close_codex_source(&src);
+}
+
+/* T-FO-02: an explicit hard pin blocks quota failover; unpinning re-enables rotation. */
+static void test_failover_hard_pin_blocks(void)
+{
+    auth_home();
+    const char *emails[] = {"a@example.com", "b@example.com", "c@example.com"};
+    const char *ids[] = {"W_a", "W_b", "W_c"};
+    char *keys[3] = {0};
+    seed_pool(emails, ids, 3, 3600, keys);
+    struct http_auth_source src = open_codex_source();
+    struct http_quota_evidence ev = {.status = 429,
+                                     .rate_limit_marker = "workspace_owner_usage_limit_reached"};
+
+    EXPECT(src.ops->pin_account(src.state, keys[1]) == 0);
+    EXPECT(src.ops->is_hard_pinned(src.state) != 0);
+    EXPECT_STR_EQ(src.ops->account_id(src.state), keys[1]);
+    EXPECT(serving_acct_is(&src, "W_b"));
+    EXPECT(src.ops->failover(src.state, &ev, NULL, NULL) == 0);
+    EXPECT(serving_acct_is(&src, "W_b"));
+    EXPECT(src.ops->take_notice(src.state) == NULL);
+
+    EXPECT(src.ops->pin_account(src.state, NULL) == 0);
+    EXPECT(src.ops->is_hard_pinned(src.state) == 0);
+    EXPECT(src.ops->failover(src.state, &ev, NULL, NULL) == 1);
+    EXPECT(serving_acct_is(&src, "W_c") && !serving_acct_is(&src, "W_b"));
+    char *notice = src.ops->take_notice(src.state);
+    EXPECT(notice && strstr(notice, "c@example.com") != NULL);
+    free(notice);
+
+    for (int i = 0; i < 3; i++)
+        free(keys[i]);
+    close_codex_source(&src);
+}
+
+/* T-FO-03: non-eligible quota signals (credit/bare 429, 408, 5xx, mid-stream drop) never
+ * trigger a switch, notice, or exhaustion state. */
+static void test_failover_non_trigger_matrix(void)
+{
+    static const struct {
+        long status;
+        int died_midstream;
+        const char *marker;
+        const char *body;
+    } cases[] = {
+        {429, 0, "rate_limit_reached", NULL},
+        {429, 0, "workspace_owner_credits_depleted", NULL},
+        {429, 0, "workspace_member_credits_depleted", NULL},
+        {429, 0, NULL, "{\"error\":{\"message\":\"rate limited\"}}"},
+        {429, 0, NULL, "{\"error\":{\"code\":\"rate_limit_exceeded\"}}"},
+        {429, 0, NULL, "{\"error\":{\"code\":\"insufficient_quota\"}}"},
+        {408, 0, NULL, NULL},
+        {500, 0, NULL, NULL},
+        {503, 0, NULL, NULL},
+        {0, 1, NULL, NULL},
+    };
+    auth_home();
+    const char *emails[] = {"a@example.com", "b@example.com", "c@example.com"};
+    const char *ids[] = {"W_a", "W_b", "W_c"};
+    char *keys[3] = {0};
+    seed_pool(emails, ids, 3, 3600, keys);
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct http_auth_source src = open_codex_source();
+        struct http_quota_evidence ev = {.status = cases[i].status,
+                                         .died_midstream = cases[i].died_midstream,
+                                         .rate_limit_marker = cases[i].marker,
+                                         .error_body = cases[i].body};
+        EXPECT(src.ops->failover(src.state, &ev, NULL, NULL) == 0);
+        EXPECT(serving_acct_is(&src, "W_a") && !serving_acct_is(&src, "W_b"));
+        EXPECT_STR_EQ(src.ops->account_id(src.state), keys[0]);
+        EXPECT(src.ops->take_notice(src.state) == NULL);
+        EXPECT(src.ops->error_message(src.state, cases[i].status, cases[i].body) == NULL);
+        src.ops->destroy(src.state);
+    }
+    for (int i = 0; i < 3; i++)
+        free(keys[i]);
+    cred_store_delete("codex");
+}
+
+static void set_offline_proxy(int enable)
+{
+    if (enable) {
+        setenv("HTTPS_PROXY", "http://127.0.0.1:1", 1);
+        setenv("https_proxy", "http://127.0.0.1:1", 1);
+        unsetenv("NO_PROXY");
+        unsetenv("no_proxy");
+    } else {
+        unsetenv("HTTPS_PROXY");
+        unsetenv("https_proxy");
+    }
+}
+
+/* T-FO-04: recover is same-account only and never fails over to B; transient refresh failure
+ * keeps credentials, and a dead/missing store grant disables A in memory only. */
+static void test_recover_stays_on_current_account(void)
+{
+    auth_home();
+    const char *emails[] = {"a@example.com", "b@example.com"};
+    const char *ids[] = {"W_a", "W_b"};
+    char *keys[2] = {0};
+    seed_pool(emails, ids, 2, 3600, keys);
+    struct http_auth_source src = open_codex_source();
+
+    int retried = 1;
+    EXPECT(src.ops->recover(src.state, &retried, NULL, NULL) == 0);
+    EXPECT(retried == 1 && src.ops->take_notice(src.state) == NULL);
+
+    set_offline_proxy(1);
+    retried = 0;
+    EXPECT(src.ops->recover(src.state, &retried, NULL, NULL) == 0);
+    EXPECT(retried == 1);
+    EXPECT(serving_acct_is(&src, "W_a") && !serving_acct_is(&src, "W_b"));
+    EXPECT(src.ops->take_notice(src.state) == NULL);
+    char *msg = src.ops->unauthorized_message(src.state);
+    EXPECT_STR_EQ(msg, "could not refresh the codex login — retry, or run /login");
+    free(msg);
+    struct http_quota_evidence unauthorized = {.status = 401};
+    EXPECT(src.ops->failover(src.state, &unauthorized, NULL, NULL) == 0);
+    src.ops->destroy(src.state);
+
+    /* Expired token offline also stays on A with refresh_transient set. */
+    seed_pool(emails, ids, 2, -60, NULL);
+    src = open_codex_source();
+    set_offline_proxy(1);
+    retried = 0;
+    EXPECT(src.ops->recover(src.state, &retried, NULL, NULL) == 0);
+    EXPECT(retried == 1 && serving_acct_is(&src, "W_a"));
+    EXPECT(src.ops->take_notice(src.state) == NULL);
+    src.ops->destroy(src.state);
+    set_offline_proxy(0);
+
+    /* Missing store entry forces CODEX_REFRESH_DEAD locally (no network) -> A disabled in RAM. */
+    src = open_codex_source();
+    set_offline_proxy(1);
+    EXPECT(cred_store_delete("codex") == 1);
+    retried = 0;
+    EXPECT(src.ops->recover(src.state, &retried, NULL, NULL) == 0);
+    EXPECT(retried == 1 && src.ops->take_notice(src.state) == NULL);
+    seed_pool(emails, ids, 2, 3600, NULL);
+    EXPECT(src.ops->pin_account(src.state, keys[0]) == -1); /* A disabled in memory */
+    EXPECT_STR_EQ(src.ops->account_id(src.state), keys[0]); /* pin kept; no implicit fallback */
+    EXPECT(src.ops->set_preferred(src.state, keys[0]) == PROVIDER_PREFERRED_MISSING);
+    EXPECT(serving_acct_is(&src, "W_b") && !serving_acct_is(&src, "W_a")); /* falls back to B */
+    char *notice = src.ops->take_notice(src.state);
+    EXPECT(notice && strstr(notice, "b@example.com") != NULL);
+    free(notice);
+    EXPECT(src.ops->take_notice(src.state) == NULL);
+    set_offline_proxy(0);
+    json_t *entry = cred_store_get("codex");
+    const char *active =
+        entry ? json_string_value(json_object_get(entry, "active_account_id")) : NULL;
+    EXPECT(active && strcmp(active, keys[0]) == 0); /* store active_account_id untouched */
+    json_decref(entry);
+
+    free(keys[0]);
+    free(keys[1]);
+    close_codex_source(&src);
+}
+
+/* T-RS-02 (pin not persisted across sessions) + set_preferred OK / MISSING / UNAVAILABLE
+ * mapping, mismatch notice, and T-RS-08/T-RS-09 account_pin vs live auth behavior. */
+static void test_set_preferred_and_missing_fallback(void)
+{
+    auth_home();
+    const char *emails[] = {"a@example.com", "b@example.com"};
+    const char *ids[] = {"W_a", "W_b"};
+    char *keys[2] = {0};
+    seed_pool(emails, ids, 2, 3600, keys);
+    struct http_auth_source src = open_codex_source();
+
+    EXPECT(src.ops->set_preferred(src.state, keys[1]) == PROVIDER_PREFERRED_OK);
+    EXPECT_STR_EQ(src.ops->account_id(src.state), keys[1]);
+    EXPECT(src.ops->is_hard_pinned(src.state) == 0 && serving_acct_is(&src, "W_b"));
+
+    /* T-RS-02: hard pin in one session is neither visible to the next nor written to store. */
+    EXPECT(src.ops->pin_account(src.state, keys[1]) == 0);
+    EXPECT(src.ops->is_hard_pinned(src.state) != 0);
+    src.ops->destroy(src.state);
+    src = open_codex_source();
+    EXPECT(src.ops->is_hard_pinned(src.state) == 0);
+    json_t *entry = cred_store_get("codex");
+    const char *active =
+        entry ? json_string_value(json_object_get(entry, "active_account_id")) : NULL;
+    EXPECT(active && strcmp(active, keys[0]) == 0);
+    json_decref(entry);
+
+    /* T-RS-08 (spec doc): missing preferred key -> D3 store-active fallback + ONE notice. */
+    char *missing_key = codex_account_pool_key("missing@example.com", "GONE");
+    EXPECT(src.ops->set_preferred(src.state, missing_key) == PROVIDER_PREFERRED_MISSING);
+    free(missing_key);
+    EXPECT_STR_EQ(src.ops->account_id(src.state), keys[0]);
+    EXPECT(serving_acct_is(&src, "W_a") && src.ops->is_hard_pinned(src.state) == 0);
+    char *notice = src.ops->take_notice(src.state);
+    EXPECT(notice && strstr(notice, "codex: session account unavailable") != NULL &&
+           strstr(notice, "a@example.com") != NULL);
+    free(notice);
+    EXPECT(src.ops->take_notice(src.state) == NULL); /* no switch notice */
+    src.ops->destroy(src.state);
+
+    /* T-RS-09: expired preferred B with offline proxy -> UNAVAILABLE, no fallback to A's pin. */
+    seed_pool(emails, ids, 2, -60, NULL);
+    src = open_codex_source();
+    set_offline_proxy(1);
+    EXPECT(src.ops->set_preferred(src.state, keys[1]) == PROVIDER_PREFERRED_UNAVAILABLE);
+    EXPECT(src.ops->is_hard_pinned(src.state) == 0);
+    EXPECT_STR_EQ(src.ops->account_id(src.state), keys[1]); /* binding = requested key */
+    EXPECT(serving_acct_is(&src, "W_a") && !serving_acct_is(&src, "W_b")); /* live auth stays A */
+    EXPECT(src.ops->take_notice(src.state) == NULL);
+    set_offline_proxy(0);
+
+    free(keys[0]);
+    free(keys[1]);
+    close_codex_source(&src);
+}
+
+/* T-RS-08 in assignment brief (RR begin_user_turn + in-memory exhaustion marks; spec doc
+ * T-RS-08 missing-preferred behavior is asserted in test_set_preferred_and_missing_fallback).
+ * Exhaustion marks are in-memory only: within a session begin_user_turn skips exhausted pool
+ * entries, while a fresh session reloads enabled accounts from the unchanged store. */
+static void test_begin_user_turn_exhaustion_semantics(void)
+{
+    auth_home();
+    const char *emails[] = {"a@example.com", "b@example.com", "c@example.com"};
+    const char *ids[] = {"W_a", "W_b", "W_c"};
+    char *keys[3] = {0};
+    seed_pool(emails, ids, 3, 3600, keys);
+    config_set_override("accounts.strategy", "round-robin");
+    struct http_auth_source src = open_codex_source();
+    struct http_quota_evidence ev = {.status = 429,
+                                     .rate_limit_marker = "workspace_owner_usage_limit_reached"};
+
+    EXPECT(src.ops->failover(src.state, &ev, NULL, NULL) == 1); /* A exhausted -> B */
+    free(src.ops->take_notice(src.state));
+    EXPECT(src.ops->failover(src.state, &ev, NULL, NULL) == 1); /* B exhausted -> C */
+    free(src.ops->take_notice(src.state));
+    EXPECT(serving_acct_is(&src, "W_c"));
+
+    src.ops->begin_user_turn(src.state); /* hold-once keeps C */
+    EXPECT(serving_acct_is(&src, "W_c"));
+    src.ops->begin_user_turn(src.state); /* A and B exhausted in RAM -> never selected */
+    src.ops->begin_user_turn(src.state);
+    EXPECT(serving_acct_is(&src, "W_c") && !serving_acct_is(&src, "W_a") &&
+           !serving_acct_is(&src, "W_b"));
+    src.ops->destroy(src.state);
+
+    /* Reload from disk: in-memory quota_exhausted flags were never persisted. */
+    src = open_codex_source();
+    EXPECT(serving_acct_is(&src, "W_a"));
+    src.ops->begin_user_turn(src.state);
+    EXPECT(serving_acct_is(&src, "W_a"));
+    src.ops->begin_user_turn(src.state);
+    EXPECT(serving_acct_is(&src, "W_b"));
+
+    for (int i = 0; i < 3; i++)
+        free(keys[i]);
+    close_codex_source(&src);
+}
+
+/* T-RR-01 (default failover does not cycle; round-robin cadence holds turn 1 on A then steps
+ * B, C, wraps to A; subrequests never advance; hard pin wins and unpin resumes movement). */
+static void test_round_robin_turn_cursor(void)
+{
+    auth_home();
+    const char *emails[] = {"a@example.com", "b@example.com", "c@example.com"};
+    const char *ids[] = {"W_a", "W_b", "W_c"};
+    char *keys[3] = {0};
+    seed_pool(emails, ids, 3, 3600, keys);
+
+    struct http_auth_source src = open_codex_source();
+    EXPECT(codex_rotation_strategy_for(NULL) == CODEX_ROTATION_FAILOVER);
+    for (int i = 0; i < 4; i++)
+        src.ops->begin_user_turn(src.state);
+    EXPECT(serving_acct_is(&src, "W_a")); /* default strategy: no turn cycling */
+
+    config_set_override("accounts.strategy", "round-robin");
+    EXPECT(codex_rotation_strategy_for(NULL) == CODEX_ROTATION_ROUND_ROBIN);
+    src.ops->destroy(src.state);
+    src = open_codex_source();
+    EXPECT(serving_acct_is(&src, "W_a"));
+    src.ops->begin_user_turn(src.state); /* turn 1 stays on A */
+    EXPECT(serving_acct_is(&src, "W_a"));
+    for (int i = 0; i < 4; i++) { /* repeated subrequests within turn */
+        char **h = src.ops->headers(src.state, "sess-1", 1);
+        EXPECT(headers_contain(h, "chatgpt-account-id: W_a"));
+        string_array_free(h);
+    }
+    EXPECT(serving_acct_is(&src, "W_a"));
+
+    src.ops->begin_user_turn(src.state); /* turn 2 */
+    EXPECT(serving_acct_is(&src, "W_b"));
+    src.ops->begin_user_turn(src.state); /* turn 3 */
+    EXPECT(serving_acct_is(&src, "W_c"));
+    src.ops->begin_user_turn(src.state); /* turn 4 wraps to A */
+    EXPECT(serving_acct_is(&src, "W_a"));
+
+    EXPECT(src.ops->pin_account(src.state, keys[1]) == 0);
+    EXPECT(src.ops->is_hard_pinned(src.state) != 0);
+    src.ops->begin_user_turn(src.state);
+    EXPECT(serving_acct_is(&src, "W_b")); /* hard pin wins over RR */
+    EXPECT(src.ops->pin_account(src.state, NULL) == 0);
+    EXPECT(src.ops->is_hard_pinned(src.state) == 0);
+    src.ops->begin_user_turn(src.state); /* unpin resumes RR movement */
+    EXPECT(serving_acct_is(&src, "W_c"));
+
+    for (int i = 0; i < 3; i++)
+        free(keys[i]);
+    close_codex_source(&src);
+}
+
+/* T-RR-02: global accounts.strategy (or HAX_ACCOUNTS_STRATEGY env) selects round-robin for the
+ * codex route when the provider key is unset; RR turns compose with failover marks. */
+static void test_round_robin_with_failover(void)
+{
+    auth_home();
+    const char *emails[] = {"a@example.com", "b@example.com", "c@example.com"};
+    const char *ids[] = {"W_a", "W_b", "W_c"};
+    char *keys[3] = {0};
+    seed_pool(emails, ids, 3, 3600, keys);
+
+    config_set_override("accounts.strategy", "round-robin");
+    EXPECT(codex_rotation_strategy_for("providers.codex") == CODEX_ROTATION_ROUND_ROBIN);
+    config_set_override("accounts.strategy", NULL);
+    EXPECT(codex_rotation_strategy_for("providers.codex") == CODEX_ROTATION_FAILOVER);
+    setenv("HAX_ACCOUNTS_STRATEGY", "round-robin", 1);
+    EXPECT(codex_rotation_strategy_for("providers.codex") == CODEX_ROTATION_ROUND_ROBIN);
+    unsetenv("HAX_ACCOUNTS_STRATEGY");
+    EXPECT(codex_rotation_strategy_for("providers.codex") == CODEX_ROTATION_FAILOVER);
+
+    config_set_override("accounts.strategy", "round-robin");
+    struct http_auth_source src = open_codex_source();
+    struct http_quota_evidence ev = {.status = 429,
+                                     .rate_limit_marker = "workspace_owner_usage_limit_reached"};
+    src.ops->begin_user_turn(src.state);
+    EXPECT(serving_acct_is(&src, "W_a"));
+
+    EXPECT(src.ops->failover(src.state, &ev, NULL, NULL) == 1);
+    EXPECT(serving_acct_is(&src, "W_b"));
+    EXPECT_STR_EQ(src.ops->account_id(src.state), keys[0]); /* binding unchanged (D4) */
+    free(src.ops->take_notice(src.state));
+
+    src.ops->begin_user_turn(src.state); /* next turn advances from live B to C */
+    EXPECT(serving_acct_is(&src, "W_c"));
+
+    EXPECT(src.ops->failover(src.state, &ev, NULL, NULL) == 1);
+    EXPECT(serving_acct_is(&src, "W_b") && !serving_acct_is(&src, "W_a")); /* A exhausted */
+    char *notice = src.ops->take_notice(src.state);
+    EXPECT(notice && strstr(notice, "b@example.com") != NULL);
+    free(notice);
+
+    for (int i = 0; i < 3; i++)
+        free(keys[i]);
+    close_codex_source(&src);
+}
 int main(void)
 {
     test_email_claim();
@@ -469,5 +1110,15 @@ int main(void)
     test_load_prefers_hax_store();
     test_auth_session();
     test_status_reasons();
+    test_classify_quota_matrix();
+    test_route_failover_enabled();
+    test_failover_marker_switch_and_exhaustion();
+    test_failover_hard_pin_blocks();
+    test_failover_non_trigger_matrix();
+    test_recover_stays_on_current_account();
+    test_set_preferred_and_missing_fallback();
+    test_begin_user_turn_exhaustion_semantics();
+    test_round_robin_turn_cursor();
+    test_round_robin_with_failover();
     T_REPORT();
 }
