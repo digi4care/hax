@@ -207,7 +207,7 @@ static void use_fresh_session_state(void)
 static char *write_session(const char *provider, const char *model, const char *effort,
                            const char *preset, const struct item *items, size_t n)
 {
-    struct session_log *log = session_log_open(provider, model, NULL, effort, preset);
+    struct session_log *log = session_log_open(provider, model, NULL, effort, preset, NULL);
     EXPECT(log != NULL);
     if (!log)
         return xstrdup("/nonexistent");
@@ -230,10 +230,10 @@ static void test_recording_control(void)
     /* Explicit opt-out must avoid even opening a log; "auto" is resolved by
      * the agent and remains recordable at this lower layer. */
     setenv("HAX_NO_SESSION", "1", 1);
-    EXPECT(session_log_open("alpha", "m1", NULL, "high", NULL) == NULL);
+    EXPECT(session_log_open("alpha", "m1", NULL, "high", NULL, NULL) == NULL);
 
     setenv("HAX_NO_SESSION", "auto", 1);
-    struct session_log *log = session_log_open("alpha", "m1", NULL, "high", NULL);
+    struct session_log *log = session_log_open("alpha", "m1", NULL, "high", NULL, NULL);
     EXPECT(log != NULL);
     session_log_close(log);
     unsetenv("HAX_NO_SESSION");
@@ -402,7 +402,7 @@ static void test_resume_appends_only_new_items(void)
         (struct item){.kind = ITEM_USER_MESSAGE, .text = (char *)"again"};
 
     struct session_log *log =
-        session_log_resume(path, "alpha", "m1", "high", NULL, CONVERSATION_COUNT);
+        session_log_resume(path, "alpha", "m1", "high", NULL, NULL, CONVERSATION_COUNT);
     EXPECT(log != NULL);
     session_log_append(log, extended, CONVERSATION_COUNT + 2);
     session_log_close(log);
@@ -491,7 +491,7 @@ static void test_label_prefers_recorded_model_label(void)
 {
     use_fresh_session_state();
     struct session_log *log =
-        session_log_open("llama.cpp", "/models/Qwen3.6-35B.gguf", "Qwen3.6-35B", NULL, NULL);
+        session_log_open("llama.cpp", "/models/Qwen3.6-35B.gguf", "Qwen3.6-35B", NULL, NULL, NULL);
     EXPECT(log != NULL);
     if (!log)
         return;
@@ -531,7 +531,7 @@ static void test_resume_repairs_torn_final_line(void)
     struct item extended[5];
     memcpy(extended, base, base_n * sizeof(struct item));
     extended[base_n] = (struct item){.kind = ITEM_USER_MESSAGE, .text = (char *)"after crash"};
-    struct session_log *log = session_log_resume(path, "pa", "ma", NULL, NULL, base_n);
+    struct session_log *log = session_log_resume(path, "pa", "ma", NULL, NULL, NULL, base_n);
     EXPECT(log != NULL);
     session_log_append(log, extended, base_n + 1);
     session_log_close(log);
@@ -575,7 +575,7 @@ static void test_load_trims_dangling_tool_call(void)
 static void test_log_materialization(void)
 {
     use_fresh_session_state();
-    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL);
+    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL, NULL);
     EXPECT(log != NULL);
 
     EXPECT(session_log_materialized(log) == 0);
@@ -593,7 +593,7 @@ static void test_log_id_follows_conversation(void)
 {
     use_fresh_session_state();
     EXPECT(session_log_id(NULL) == NULL);
-    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL);
+    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL, NULL);
     EXPECT(log != NULL);
     char *first_id = xstrdup(session_log_id(log));
     char *path = xstrdup(session_log_path(log));
@@ -607,7 +607,7 @@ static void test_log_id_follows_conversation(void)
     EXPECT(strcmp(session_log_id(log), first_id) != 0);
     session_log_close(log);
 
-    log = session_log_resume(path, "pa", "ma", NULL, NULL, 0);
+    log = session_log_resume(path, "pa", "ma", NULL, NULL, NULL, 0);
     EXPECT(log != NULL);
     if (log) {
         EXPECT_STR_EQ(session_log_id(log), first_id);
@@ -643,7 +643,7 @@ static size_t count_text(const struct item *items, size_t n, const char *text)
 static void test_undo_record_retires_and_reappends(void)
 {
     use_fresh_session_state();
-    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL);
+    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL, NULL);
     EXPECT(log != NULL);
     char *path = xstrdup(session_log_path(log));
     session_log_append(log, UNDO_CONVERSATION, 9);
@@ -678,7 +678,7 @@ static void test_undo_record_retires_and_reappends(void)
 static void test_undo_record_can_retire_everything(void)
 {
     use_fresh_session_state();
-    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL);
+    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL, NULL);
     EXPECT(log != NULL);
     char *path = xstrdup(session_log_path(log));
     session_log_append(log, UNDO_CONVERSATION, 9);
@@ -696,7 +696,7 @@ static void test_undo_record_can_retire_everything(void)
 static void test_label_follows_undo_of_everything(void)
 {
     use_fresh_session_state();
-    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL);
+    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL, NULL);
     EXPECT(log != NULL);
     char *path = xstrdup(session_log_path(log));
     session_log_append(log, UNDO_CONVERSATION, 9);
@@ -729,11 +729,11 @@ static void test_label_follows_undo_of_everything(void)
 static void test_label_takes_selection_of_replacement_prompt(void)
 {
     use_fresh_session_state();
-    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL);
+    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL, NULL);
     EXPECT(log != NULL);
     char *path = xstrdup(session_log_path(log));
     session_log_append(log, UNDO_CONVERSATION, 6);
-    session_log_set_meta(log, "pb", "mb", NULL, NULL, "stance");
+    session_log_set_meta(log, "pb", "mb", NULL, NULL, "stance", NULL);
     session_log_append(log, UNDO_CONVERSATION, 9);
 
     struct session_label label;
@@ -784,7 +784,7 @@ static void test_label_keeps_opening_prompt_without_text(void)
 static void test_nested_undo_records_replay_in_order(void)
 {
     use_fresh_session_state();
-    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL);
+    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL, NULL);
     EXPECT(log != NULL);
     char *path = xstrdup(session_log_path(log));
     session_log_append(log, UNDO_CONVERSATION, 9);
@@ -813,7 +813,7 @@ static void test_nested_undo_records_replay_in_order(void)
 static void test_user_turn_records_sum_worked_time(void)
 {
     use_fresh_session_state();
-    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL);
+    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL, NULL);
     EXPECT(log != NULL);
     char *path = xstrdup(session_log_path(log));
     /* Nothing recorded before the header exists. */
@@ -832,7 +832,7 @@ static void test_user_turn_records_sum_worked_time(void)
 
     /* Undoing the newest turn keeps its time on the books but no longer offers it as the last
      * turn's duration, which would describe the wrong prompt on resume. */
-    log = session_log_resume(path, "pa", "ma", NULL, NULL, 6);
+    log = session_log_resume(path, "pa", "ma", NULL, NULL, NULL, 6);
     EXPECT(log != NULL);
     EXPECT(session_log_undo(log, 1, 3) == 0);
     session_log_close(log);
@@ -907,11 +907,11 @@ static void test_fork_writes_prefix_as_inherited_without_touching_source(void)
 static void test_selection_metadata_tracks_productive_switches(void)
 {
     use_fresh_session_state();
-    struct session_log *log = session_log_open("pa", "ma", NULL, "hi", "review");
+    struct session_log *log = session_log_open("pa", "ma", NULL, "hi", "review", NULL);
     EXPECT(log != NULL);
     char *path = xstrdup(session_log_path(log));
 
-    session_log_set_meta(log, "pb", "mb", NULL, NULL, NULL);
+    session_log_set_meta(log, "pb", "mb", NULL, NULL, NULL, NULL);
     session_log_append(log, UNDO_CONVERSATION, 3);
     struct session_meta meta;
     EXPECT(session_read_meta(path, &meta) == 0);
@@ -921,7 +921,7 @@ static void test_selection_metadata_tracks_productive_switches(void)
     EXPECT(meta.preset == NULL);
     session_meta_free(&meta);
 
-    session_log_set_meta(log, "pc", "mc", NULL, "low", "review");
+    session_log_set_meta(log, "pc", "mc", NULL, "low", "review", NULL);
     session_log_append(log, UNDO_CONVERSATION, 6);
     session_log_close(log);
     EXPECT(session_read_meta(path, &meta) == 0);
@@ -941,9 +941,9 @@ static void test_selection_metadata_tracks_productive_switches(void)
     free_items(items, n);
     session_meta_free(&meta);
 
-    struct session_log *resumed = session_log_resume(path, "pc", "mc", "low", "review", 6);
+    struct session_log *resumed = session_log_resume(path, "pc", "mc", "low", "review", NULL, 6);
     EXPECT(resumed != NULL);
-    session_log_set_meta(resumed, "pc", "md", NULL, NULL, NULL);
+    session_log_set_meta(resumed, "pc", "md", NULL, NULL, NULL, NULL);
     EXPECT(session_read_meta(path, &meta) == 0);
     EXPECT_STR_EQ(meta.model, "mc");
     EXPECT_STR_EQ(meta.preset, "review");
@@ -962,14 +962,14 @@ static void test_selection_metadata_tracks_productive_switches(void)
 static void test_discarded_selection_stays_out_of_log(void)
 {
     use_fresh_session_state();
-    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL);
+    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL, NULL);
     EXPECT(log != NULL);
     char *path = xstrdup(session_log_path(log));
     session_log_append(log, UNDO_CONVERSATION, 3);
 
     /* A selection staged for the next conversation (a `/new <preset>`) must not ride a
      * synthetic conversation-ending append into this record. */
-    session_log_set_meta(log, "pb", "mb", NULL, NULL, "next");
+    session_log_set_meta(log, "pb", "mb", NULL, NULL, "next", NULL);
     session_log_discard_selection(log);
     session_log_append(log, UNDO_CONVERSATION, 6);
     session_log_close(log);
@@ -988,11 +988,11 @@ static void test_discarded_selection_stays_out_of_log(void)
 static void test_undo_keeps_effective_selection(void)
 {
     use_fresh_session_state();
-    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL);
+    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL, NULL);
     EXPECT(log != NULL);
     char *path = xstrdup(session_log_path(log));
     session_log_append(log, UNDO_CONVERSATION, 6);
-    session_log_set_meta(log, "pb", "mb", NULL, NULL, "stance");
+    session_log_set_meta(log, "pb", "mb", NULL, NULL, "stance", NULL);
     session_log_append(log, UNDO_CONVERSATION, 9);
 
     EXPECT(session_log_undo(log, 1, 3) == 0);
@@ -1110,6 +1110,74 @@ static void test_load_budgets_images_from_compaction_seed(void)
     unlink(path);
 }
 
+static void test_session_account_round_trip(void)
+{
+    use_fresh_session_state();
+    const char *key = "23:alice.smith@example.com|ws-1:2";
+    struct session_log *log = session_log_open("alpha", "m1", NULL, "high", NULL, key);
+    EXPECT(log != NULL);
+    if (!log)
+        return;
+    char *path = xstrdup(session_log_path(log));
+    struct item it = {.kind = ITEM_USER_MESSAGE, .text = xstrdup("hi")};
+    session_log_append(log, &it, 1);
+    session_log_close(log);
+    item_free(&it);
+
+    struct session_meta meta = {0};
+    struct item *items = NULL;
+    size_t n = 0;
+    EXPECT(session_load(path, &items, &n, &meta) == 0);
+    EXPECT_STR_EQ(meta.account, key);
+    free_items(items, n);
+    session_meta_free(&meta);
+    free(path);
+
+    /* legacy NULL account */
+    use_fresh_session_state();
+    struct session_log *log2 = session_log_open("alpha", "m1", NULL, "high", NULL, NULL);
+    EXPECT(log2 != NULL);
+    if (log2) {
+        char *p2 = xstrdup(session_log_path(log2));
+        struct item it2 = {.kind = ITEM_USER_MESSAGE, .text = xstrdup("hi")};
+        session_log_append(log2, &it2, 1);
+        session_log_close(log2);
+        item_free(&it2);
+        struct session_meta m2 = {0};
+        struct item *is = NULL;
+        size_t cn = 0;
+        EXPECT(session_load(p2, &is, &cn, &m2) == 0);
+        EXPECT(m2.account == NULL);
+        free_items(is, cn);
+        session_meta_free(&m2);
+        free(p2);
+    }
+
+    /* legacy bare account id */
+    use_fresh_session_state();
+    struct session_log *log3 = session_log_open("alpha", "m1", NULL, "high", NULL, "W1");
+    EXPECT(log3 != NULL);
+    if (log3) {
+        char *p3 = xstrdup(session_log_path(log3));
+        struct item it3 = {.kind = ITEM_USER_MESSAGE, .text = xstrdup("hi")};
+        session_log_append(log3, &it3, 1);
+        session_log_close(log3);
+        item_free(&it3);
+        struct session_meta m3 = {0};
+        struct item *is3 = NULL;
+        size_t cn3 = 0;
+        EXPECT(session_load(p3, &is3, &cn3, &m3) == 0);
+        EXPECT_STR_EQ(m3.account, "W1");
+        free_items(is3, cn3);
+        session_meta_free(&m3);
+        free(p3);
+    }
+}
+
+static void test_session_format_version_one(void)
+{
+    EXPECT(SESSION_FORMAT_VERSION == 1);
+}
 int main(void)
 {
     /* Outside any repository, so recorded sessions neither run git nor depend on the checkout. */
@@ -1117,6 +1185,8 @@ int main(void)
     test_item_codec_round_trip();
     test_recording_control();
     test_session_round_trip();
+    test_session_account_round_trip();
+    test_session_format_version_one();
     test_reasoning_provenance_round_trip();
     test_session_listing();
     test_prompt_history_path_shares_session_directory();

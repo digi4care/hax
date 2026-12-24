@@ -1,0 +1,453 @@
+# Provider-account rotation within one route
+
+Status: normative design specification for Beads `hax-hlj` (`.2` implementation and `.3` offline
+verification). Companion test oracle: `docs/provider-account-rotation-tests.md`.
+
+## Goal and non-goals
+
+Within one resolved route, HAX can rotate among multiple credentials of that route. A switch never
+changes route provider ID, `providers.<id>` config block, `base_url`, wire/API dialect, model ID,
+or request payload semantics. Only credential material and credential-bound auth headers
+(`chatgpt-account-id`) change; there is never cross-provider or cross-route failover.
+
+`provider_api_key(const char *config_prefix, const char *api_key_env)` (returning `const char *`,
+`src/providers/provider_config.h:57`) keeps its exact signature and single-key config behavior.
+Pool resolution is an additive credential/auth-source mechanism alongside it, built on shared
+`http_auth_source` / `http_auth_ops` (`src/providers/http_provider.h`) and `stream_retry`
+(`src/providers/stream_retry.h`) seams. Provider adapters never grow per-vendor retry or failover
+loop rewrites, and providers without a configured pool behave as before.
+
+Non-goals in v1: cross-provider or model fallback, wire-format changes, cost attribution,
+cross-process schedulers, rotation on bare 429/generic/shared limits, and A/B experimentation.
+Recovery-before-switch is not default or built now; it is only a possible future config variant.
+
+## Route model
+
+Pools are opt-in per route (Option A): one exists only when configured or stored for that route.
+Distinct provider IDs/config blocks are distinct routes even sharing an env var. Option A covers
+Codex OAuth, `api_key_pool_env` key pools, and custom `providers.<id>` routes. Custom and key pools
+may do opt-in RR and explicit selection, never quota failover.
+
+Concrete static-key pool config (`api_key_pool_env`):
+
+- Leaf `api_key_pool_env` is added to `PROVIDER_FIELDS` in `src/providers/provider_config.c` as
+  `PROVIDER_FIELD_UNPINNED` (scalar string): comma-separated ENV VAR NAMES, e.g.
+  `"OPENAI_KEY_MAIN,OPENAI_KEY_ALT"`. Trim whitespace around commas and skip empty tokens.
+- Values are env var names ONLY, never secret values. Secrets stay in process environment and
+  never enter pool keys, labels, logs, or `cred_store`. Every served key is passed to
+  `trace_register_secret(key)` so `HAX_TRACE` redacts it.
+- Applies ONLY when `!def->auth_source` (static-key built-ins and custom `providers.<id>` in
+  `http_provider_new`). Unset or empty `api_key_pool_env` leaves `provider_api_key()` /
+  `provider->api_key` 100% unchanged; routes with own `auth_source` (`codex`, `llamacpp`) ignore it.
+- Generic key-pool `http_auth_source` (`ops` hooks, owned state, `destroy`) is attached by
+  `http_provider_new`. Pool key is env var name; initial selection is first listed env var resolving
+  non-empty. Strategy comes from `providers.<id>.accounts.strategy` then global `accounts.strategy`:
+  `round-robin` advances once per top-level user turn via `begin_user_turn` over env names currently
+  resolving non-empty (held across subrequests via `ops->headers`); `failover` keeps selection.
+- `ops->headers` emits the exact scheme `http_provider` uses today: `x-api-key: <key>` on
+  Anthropic Messages wire, `Authorization: Bearer <key>` otherwise; `anthropic-version` and extra
+  headers unchanged. `http_provider_availability` is true iff at least one listed env var
+  resolves non-empty; when none do, reason names the missing env var names.
+- On key pools in v1 `ops->failover` ALWAYS returns 0 and `ops->recover` ALWAYS returns 0 (no
+  quota failover or refresh; 401/403 is a plain auth error). `ops->account_id` returns current
+  env-name pool key; `ops->pin_account` hard-pins that env name (rejected if not in pool);
+  `ops->set_preferred` restores session `account` env-name binding non-explicitly.
+
+Route isolation: `opencode-zen` (`https://opencode.ai/zen/v1`) and `opencode-go`
+(`https://opencode.ai/zen/go/v1`) are separate `providers.<id>` blocks despite sharing
+`OPENCODE_API_KEY` and never share a pool, RR cursor, or exclusion state. `openai` and custom
+`providers.my-openai` are separate; marker maps never transfer. `llamacpp`, `ollama`, and `mock`
+have no provider-quota rotation (N/A).
+
+## Credential pool storage and identity
+
+Pools live in the existing provider-agnostic `cred_store` entry (`src/cred_store.h`) keyed by
+provider ID (`"codex"` for Codex). An entry holds an `accounts` array plus `active_account_id`
+(local pool key of the default account). Legacy single-credential entries (credential fields at
+top level, no `accounts` array) load and behave identically and are not rewritten merely by read.
+
+Persistence rules:
+
+- Every store mutation (login/upsert, remove, logout, token-refresh persistence) goes through
+  `cred_store_update`: cross-process `flock(LOCK_EX)` on the sidecar lock, read-modify-write of
+  only that provider's JSON object, and atomic replace with mode 0600. Pool transforms preserve
+  unrelated fields in the provider entry.
+- `cred_store` lock protects persistence and refresh transactions only — never account selection,
+  account reservation, or RR cursors. Store `active_account_id` changes only via explicit store
+  operations (`/login`, `/accounts add`, `/accounts remove`, `/logout`), never via failover.
+
+Codex pool key is canonical composite identity `(email, account_id)`:
+
+- `email` is decoded from `id_token` (`email` claim or `https://api.openai.com/profile`.email via
+  `codex_jwt_email`) when present; `account_id` is workspace `chatgpt_account_id`.
+- Non-empty `email`: `<len>:<email>|<account_id>` where `<len>` is decimal UTF-8 byte length of
+  `email` without leading zeros. Example: `alice@example.com` (17 bytes) and `ws-123` give
+  `17:alice@example.com|ws-123`. Length prefixing is collision-free for `:` or `|` in components.
+  Decode reads digits to `:`, requires exact `<len>` email bytes and `|` at that offset, and
+  rejects malformed keys (leading zeros, non-digits, bad length, missing `|`).
+- Missing/empty `email` (legacy token): pool key falls back to bare `account_id`.
+
+Consequences: same `email` in two workspaces coexists and two emails in one workspace coexist;
+identical `(email, account_id)` upsert replaces tokens in place. Pool key is LOCAL identity only:
+upstream `chatgpt-account-id` ALWAYS carries raw workspace `account_id` of the serving credential,
+never the composite key. `provider_account_id()` (session metadata accessor) returns local pool
+key. Static-key pool key is the env var name. Display label is `<email> (<account_id>)` when email
+is known and `<account_id>` otherwise (for static-key pool entries label/key is env var name); UI
+displays labels while bindings and pins compare canonical pool keys.
+
+## Rotation strategy and cadence
+
+- `failover` (default inside a configured pool): serve on selected active credential; change only
+  on explicit user selection, D3 resume fallback, or eligible quota failover.
+- `round-robin` (opt-in): select one credential per top-level user turn from enabled entries
+  (skipping in-memory `quota_exhausted` or dead-grant disabled entries); retain it across every
+  tool call, model round-trip, and subrequest of that turn (including same-account transport
+  retries); advance once on the next top-level user turn.
+
+Config keys, precedence, and validation (settled):
+
+- Global `accounts.strategy` (env `HAX_ACCOUNTS_STRATEGY`), choices `failover|round-robin`, default
+  `failover` (declared in `src/config.c`). Route override `providers.<id>.accounts.strategy`
+  belongs to the resolved route's `providers.<id>` block and WINS over global when set. Read
+  provider key first; read global `accounts.strategy` only when provider key is unset.
+- Unset means `config_json_node(key) != NULL` is false (`src/config.h:47`); `config_source(key)`
+  (`src/config.h:202`) is also available. Any explicitly set string other than exact `failover` or
+  `round-robin` (including `""`) fails validation with a clear error naming key, value, and choices
+  (never silently fall back). Validate global `accounts.strategy` via
+  `config_value_valid(config_setting_find(...), v)` (`config.h:199,205`) and exact provider match.
+
+Cursor scope: RR cursor and failover selection are process-local per resolved route, never in
+`cred_store` or session files. Cursor advances only in `begin_user_turn`, never in tokenless
+`prepare` or per HTTP attempt; hard pin overrides RR. A resumed preferred binding is served on the
+first post-resume user turn, and the cursor positions there so turn two advances to its successor.
+
+## Error and quota policy
+
+1. DIRECT failover on provider-classified, credential-specific quota-exhaustion HTTP 429. NO
+   same-account forced refresh or recovery before switching: token refresh does not repair quota
+   exhaustion and static keys do not refresh. `recover` still runs first on the `stream_retry`
+   callback path, but returns 0 for 429 so no refresh happens before `failover`.
+2. Classification is explicit, route-specific, credential-scope-matched, and pure over response
+   evidence (`status`, `died_midstream`, `x-codex-rate-limit-reached-type` header, bounded
+   `response.error_body` / parsed `error.code`, `error.type`, `error.message`) passed through
+   `stream_retry` and `http_provider` failover bridge. Bare 429 or generic `"quota"` strings never
+   qualify, and `died_midstream` never rotates.
+3. Codex OAuth 429 qualifies iff `status == 429 && died_midstream == 0` and header value is exactly
+   an allow-listed marker below. Header is necessary and sufficient on 429: body codes never
+   qualify alone and non-429 statuses never qualify with the header.
+4. NEVER fail over on: 429 with missing/unknown header or `rate_limit_reached`,
+   `rate_limit_exceeded`, or `slow_down` markers; generic or shared quota/billing codes
+   (`insufficient_quota` on Codex OAuth, `quota_exceeded`, `usage_not_included`,
+   `credit_balance_exhausted`) or shared
+   workspace/org/project codes (`workspace_owner_credits_depleted`,
+   `workspace_member_credits_depleted`, `organization_spend_limit_exceeded`,
+   `project_spend_limit_exceeded`, `organization_usage_limit_exceeded`, other `organization_*` or
+   `project_*`); status 0, 408, 5xx, 400/404/422 invalid requests, or mid-stream SSE death. These
+   stay on current credential with bounded same-account handling (`src/transport/retry.c`
+   `retry_should_attempt` and `TERMINAL_429_CODES`, where terminal quota codes stop with an error).
+5. OAuth 401/403 stays ONLY on existing same-account `recover` path (`codex_auth_recover` ->
+   `codex_login_ensure_fresh` forced refresh under existing guard) and NEVER triggers pool
+   failover. A dead refresh grant (`invalid_grant`) marks that pool entry disabled in memory and
+   returns an auth error on the current account (or D3 MISSING during resume); it never triggers
+   quota failover.
+6. Bounded failover pass: each pool credential is tried AT MOST ONCE per pass (never A -> B -> A).
+   Eligible quota 429 marks that credential `quota_exhausted` in memory only (never persisted),
+   switches once to next enabled non-exhausted credential, rebuilds headers, and resends identical
+   `request.body`. Later turns skip `quota_exhausted` marks (cleared on restart). Hard pin NEVER
+   switches on quota 429. With none left, stop with ONE summary error naming route `codex` and
+   stating all pool credentials are quota-exhausted/unavailable. Notice fires once; store default
+   `active_account_id` is never mutated by failover.
+
+## Provider route marker matrix
+
+Accepted `hax-hlj.1` baseline. Quota failover is fail-closed per route: routes not explicitly
+enabled below have NO quota failover and there is no generic fallback heuristic.
+
+| Route | v1 quota failover | Eligible 429 allow-list | Explicitly NOT eligible | Notes |
+| --- | --- | --- | --- | --- |
+| `codex` (ChatGPT OAuth) | ENABLED (subject to `.4` live check) | Header `x-codex-rate-limit-reached-type` = `workspace_owner_usage_limit_reached` or `workspace_member_usage_limit_reached` on HTTP 429 | `workspace_owner_credits_depleted`, `workspace_member_credits_depleted` (shared credits); `rate_limit_reached`, `rate_limit_exceeded`, `slow_down`; missing/unknown header; body-only `insufficient_quota`, `quota_exceeded`, `usage_not_included`, `credit_balance_exhausted`, `organization_*` or `project_*` codes; non-429 statuses | OAuth refresh only on 401/403 `recover` |
+| `openai` (API-key route) | DISABLED by default in v1 | Candidate only (not enabled): `api_key_spend_limit_exceeded` (per-key spend limit on HTTP 429) | `insufficient_quota`, `credit_balance_exhausted`, `organization_spend_limit_exceeded`, `project_spend_limit_exceeded`, `organization_usage_limit_exceeded`, Codex header markers, generic 429s | Key pools and explicit/RR selection MAY work; `api_key_spend_limit_exceeded` is NOT verified by Codex OAuth `.4` — enabling later needs its own separate live verification and explicit user approval |
+| Other built-in API-key routes (`anthropic`, `gemini`, `deepseek`, `openrouter`, `opencode-zen`, `opencode-go`, etc.) | DISABLED | None in v1 | All 429s, including org spend caps; OpenRouter key limit is HTTP 402 (`openrouter_key_limit`), not 429; OpenCode zen/go have no verified structured quota marker | Explicit or RR selection only |
+| Custom `providers.<id>` (`openai-compatible`, `anthropic-compatible`, config-defined blocks) | DISABLED | None; never borrow OpenAI or Anthropic maps | Every 429 regardless of body code or Codex header | May do opt-in RR per turn and explicit `/accounts` switching |
+| Local (`llamacpp`, `ollama`) and `mock` | N/A | None | N/A | No provider-account quota concept |
+
+Codex provenance and `.4` gate: the two allow-listed markers come from official Codex client
+source (openai/codex commit `102fc57e4ac485f7a669d3bc6a8994335c3fbe46`, `src/codex-rs` protocol
+`RateLimitReachedType` and `x-codex-rate-limit-reached-type` contract) — client-source evidence,
+not yet live-backend observation. They are the approved `.1` candidate allow-list, enabled in
+code for Codex OAuth behind the response-evidence seam and subject to live verification in `.4`:
+if `.4` shows either marker is shared across all users of a workspace rather than specific to the
+requesting credential/member scope, policy switches that marker off. Both are typed usage/spend-cap
+markers distinguished from shared credit depletion; attribution to this credential's response is
+via active Bearer token plus `chatgpt-account-id` of the synchronous request, and any future Codex
+marker variant stays disabled until proven credential/member-scoped and confirmed in `.4`.
+
+OpenAI API keys distinguish per-key spend limit from shared org/project/balance codes (and HTTP 402
+key/balance limits elsewhere): only a verified credential-scoped 429 qualifies. `.1` enables Codex
+OAuth markers now and keeps all other routes disabled in v1. Because `.4` is Codex OAuth only,
+`openai` `api_key_spend_limit_exceeded` (the single next candidate) requires its own separate live
+verification and explicit user approval before enablement.
+
+## Pinning, resume, session metadata, and removal
+
+Three states stay distinct:
+
+1. Hard pin (`/accounts pin <account>`): runtime-only pinned pool key with `pin_explicit = 1`.
+   Failover NEVER overrides it, even on eligible quota 429 (error returns on pinned account).
+   Never persisted across restart. `/accounts unpin` clears `pin_explicit` in memory.
+2. Preferred start (resumed session `account`): initial credential on resume with
+   `pin_explicit = 0` — NOT a hard pin; session MAY fail over from it on eligible quota 429.
+3. Store default (`active_account_id`): fallback pool key when neither hard pin nor preferred
+   binding applies. Failover never changes it.
+
+Session metadata (v1) and D4:
+
+- Session format stays v1 (`SESSION_FORMAT_VERSION 1`, `src/session.h` / `src/session.c`) using
+  only the existing optional nullable string `account` in header / `selection` record. No new
+  field or version bump.
+- For Codex pool sessions `account` stores the canonical local pool key (composite string or bare
+  `account_id` without email). `provider_account_id()` and `session_log_set_meta` use this pool
+  key; wire `chatgpt-account-id` gets raw workspace `account_id`.
+- Auth session holds `account_pin` (local pool key) independent of live credential and
+  `pin_explicit`. `account_id` returns `account_pin`, so `provider_account_id()` returns it while
+  failover moves `auth`/`pool.active`.
+- D4 (binding stability): session `account` stays bound to the ORIGINAL saved/resumed binding
+  after failover (never rewrites `account_pin` or staged meta). A later resume starts from that
+  binding again and may fail over. Explicit pin/unpin updates meta via `session_log_set_meta`.
+
+Resume resolution of saved `account` (replaces hard pin at `src/agent_core.c:561-564`). Here
+`<label>` in all notices and pin/remove/unpin notes means `email` when known, else raw
+`account_id` (env var name for static-key pools); list rows use `<email> (<account_id>)`:
+
+1. Canonical composite pool key present in pool: restore exact credential as preferred
+   (`pin_explicit = 0`), even when store `active_account_id` differs. `account_pin` = that pool
+   key; result `PROVIDER_PREFERRED_OK`, no notice.
+2. Legacy bare `account_id` (saved key has no `<len>:` prefix; match by raw `account_id`):
+   - Exactly one match: use as preferred (`pin_explicit = 0`), `account_pin` = its canonical pool
+     key, result `OK`, NO notice.
+   - Multiple users on that `account_id`: pick store default (`active_account_id`) among matches
+     (or first enabled match if default outside them), `account_pin` = chosen pool key, result
+     `OK`, and queue ONE disambiguation mismatch notice containing exact prefix
+     `codex: session account unavailable` and chosen `<label>` (never `switched to account`, not
+     `CODEX_ACCOUNT_CHANGED`).
+3. D3 DEFINITELY missing/removed (key not in stored pool or explicitly removed credential), or
+   permanent `invalid_grant` during preferred resume refresh (marks entry disabled in memory):
+   continue on route default (or another enabled non-disabled pool account if default disabled),
+   `account_pin` = adopted fallback pool key `F`, result `PROVIDER_PREFERRED_MISSING`, and queue
+   ONE mismatch notice defined under Notices below (`codex: session account unavailable` prefix,
+   never `switched to account`, never `CODEX_ACCOUNT_CHANGED` — literal active-blocked string
+   `"the codex login belongs to a different account — run /login or /provider to switch"` at
+   `src/providers/codex_auth.c:253`). Hard pin not set on `F`; meta stages `F` on next write.
+4. D3 TEMPORARILY unavailable (credential present in pool, token refresh fails with network error,
+   timeout, or token-endpoint 5xx/429 — NOT `invalid_grant`): FAIL CLOSED returning
+   `PROVIDER_PREFERRED_UNAVAILABLE` -> `agent_session_prepare_resumed` returns `-1` BEFORE
+   `session_log_resume`. Do NOT adopt route default or another account, emit NO mismatch and NO
+   switch notice, and leave `account_pin` on the requested preferred entry. Surface exact error
+   `"cannot resume saved account %s: temporarily unavailable — retry resume later"` formatted
+   with the saved `account` string. A later resume after recovery starts on the saved binding.
+
+Removal (`/accounts remove <account>`): resolves `<account>` by canonical pool key, then unique
+`email`, then unique raw `account_id`; an ambiguous bare `account_id` is rejected with an error
+listing matching pool keys and store stays unchanged. Removes only that credential via
+`cred_store_update` with best-effort offline-safe refresh token revocation (existing
+`accounts_remove_transaction` pattern in `src/commands/accounts.c`). If it was active/default,
+reassign active to another enabled remaining credential; delete store entry only when pool is
+empty. If it was hard-pinned or currently serving in memory, clear that runtime pin/binding and
+reload live auth without touching other pool entries. `/accounts remove` applies to `cred_store`
+pools; env-backed static-key pools have no stored credentials and are controlled via
+`pin`/`unpin` and config `api_key_pool_env` (never deleting process env vars).
+
+## User commands, notices, logout, and usage
+
+Slash commands (extending `src/commands/accounts.c` and `src/slash.c`):
+
+- `/accounts` or `/accounts list`: one line per account with label prefix `<email> (<account_id>)`
+  (or `account_id` if no email), markers ` — active` (pool key == store `active_account_id`),
+  ` — current` (pool key == `provider_account_id()`), and ` — pinned` (hard-pinned). So an active
+  current non-pinned row is `a@example.com (a) — active — current` (existing format at
+  `accounts.c:54-64` plus ` — pinned` suffix). Empty pool keeps existing `/accounts add` hint.
+  For static-key env pools label is `<env-name>` (env var name) without email suffix.
+- `/accounts add` (or `/login` / `/login codex`): Codex login merges by canonical pool key via
+  `cred_store_update` (`codex_accounts_entry_upsert` by composite key): a new `(email, account_id)`
+  is inserted without overwriting existing entries; re-login of an existing key refreshes tokens.
+- `/accounts remove <account>`: removes only the named credential as above, confirming with
+  `ui_note("removed codex account %s", label)` (`src/commands/accounts.c:149`). Confirmation uses
+  `<label>` = email when known else `account_id` (existing label helper in `accounts.c`).
+- `/accounts pin <account>`: resolves via pool-key/unique-email/unique-`account_id` rule, calls
+  `provider_pin_account` (hard pin, `pin_explicit = 1`), sets `account_pin` to pool key, and prints
+  `ui_note("codex pinned to account %s", label)` (`label` = email else `account_id`, WIP pattern at
+  `accounts.c:176` updated to label). Unknown/disabled target prints
+  `ui_error("no enabled codex account '%s' — see /accounts list", target)` without switching.
+  Updates session meta via `session_log_set_meta` on next write.
+- `/accounts unpin`: clears hard pin (`pin_explicit = 0`), sets `account_pin` to current serving
+  pool key, and prints `ui_note("codex unpinned")`; updates session meta on next write. Valid when
+  a pool exists even if not currently pinned.
+- `src/slash.c` `/accounts` `.usage` (`src/slash.c:252`) becomes
+  `[list|add|remove <account>|pin <account>|unpin]`, and `accounts_later_usage` /
+  `accounts_argument_choices` include `unpin` and pool keys. `/logout` `.usage` stays `[provider]`.
+
+Pure `/accounts` verb parser and exact error strings:
+
+- `codex_accounts_parse_command(const char *argument, char **target_out, char **error_out)` in
+  `src/providers/codex_accounts.c` returns `enum codex_accounts_action` (`CODEX_ACCOUNTS_LIST`,
+  `ADD`, `REMOVE`, `PIN`, `UNPIN`, `INVALID`). Empty or `list` -> `LIST`, `add` -> `ADD`, etc.
+  `accounts_command` (`void` in `src/commands/accounts.c`) dispatches on it and calls
+  `ui_error("%s", error)` on `INVALID`; it never calls `exit()` and has no exit-code return.
+- Exact strings: missing remove target ->
+  `"/accounts remove needs an account — see /accounts list"`; missing pin target ->
+  `"/accounts pin needs an account — see /accounts list"`; unknown verb ->
+  `"unknown /accounts action '%s' — use list, add, remove <account>, pin <account>, or unpin"`
+  (extends `accounts.c:210` to list `unpin`); target not found ->
+  `"no codex account '%s' — see /accounts list"` (`accounts.c:135`); ambiguous target ->
+  `"ambiguous codex account '%s' — use one of these pool keys: %s"` listing all matching canonical
+  pool keys comma-separated so the user can disambiguate directly.
+
+Notices (all delivered via the single provider notice queue `set_rotation_notice` /
+`provider_take_notice` -> `codex_auth_session_take_rotation_notice`, drained once by
+`src/agent.c` and `src/oneshot.c`, and also drained on resume right after `session_log_resume`):
+
+- Switch notice: emitted ONLY on actual runtime failover switch, once per applied switch, with
+  exact string `codex: switched to account <label>` (`xasprintf` at `codex_auth.c:349`, where
+  `<label>` is email when known else `account_id` — existing WIP label). Never emitted on hard
+  pin, D3 fallback, unpin, or legacy disambiguation.
+- Mismatch notice: `codex: session account unavailable — using <label>` for D3 missing, and
+  `"codex: session account unavailable — multiple accounts match %s; using <label>"` formatted
+  with the bare `account_id` for legacy multi-match. Both carry `codex: session account unavailable`
+  and chosen `<label>`, and neither contains `switched to account`.
+- `CODEX_ACCOUNT_CHANGED`: unchanged auth-blocked string cited above.
+
+`/logout` (D5):
+
+- Syntax `/logout [provider]` only. NO `/logout --all` pool-wipe flag in v1.
+- Pure validator `int codex_logout_parse_args(const char *argument, char **provider_out,
+  char **error_out)` in `src/providers/codex_login.c` (`codex_login.h`): tokenize on whitespace;
+  token 0 not starting with `-` is optional `provider` (passed by `logout_command` at
+  `src/commands/login.c:141` to `resolve_argument`); all `-` tokens are flags. Any `--all` token
+  (`/logout --all`, `/logout codex --all`, `/logout --all codex`) returns `-1` with exact
+  `error_out` (single C string literal):
+  `"--all is not supported by /logout; use /accounts remove <account> to remove a specific account"`
+  Any other flag returns `-1` with `"unknown /logout flag '%s'"` (replacing `use --all` hint at
+  `login.c:153`). Extra non-flag words after provider return `-1` with
+  `"unexpected /logout argument '%s'"`. On `0` with no provider token `*provider_out = NULL`.
+  `logout_command` on `-1` calls `ui_error("%s", error)` (prints to stdout via `ui_line`/`vprintf`,
+  `src/terminal/ui.c:25`) and returns without touching store or live auth; REPL stays at prompt.
+- Remove `all_accounts` and the pool-wipe branch from `codex_logout_run` (in
+  `src/providers/codex_login.c`):
+  clean cutover to `int codex_logout_run(void)`; update `codex_login.h` and all callers/tests.
+- `codex_logout_run(void)` clears ONLY the active/default binding via `logout_transaction` through
+  `cred_store_update`: removes only active credential from pool (best-effort offline-safe token
+  revocation), promotes another stored pool credential to `active_account_id`, and deletes store
+  entry only when it was the last credential (matching legacy single-credential logout). Other
+  pool credentials are never wiped. Live auth and hard pin reload to store state. Removing a
+  non-active credential is only done via `/accounts remove`.
+
+`/usage` (D6): `/usage` (`usage_command` at `src/commands/usage.c:17`) and `--usage` show ACTIVE
+account usage only, including active account label (`email` when known else `account_id` from
+`codex_query_usage` in `src/providers/codex.c`; existing tests
+`tests/e2e/test_codex_failover.py:106` `test_usage_labels_codex_account` and `:123`
+`test_usage_falls_back_to_account_id`). No all-accounts flag or argument is offered now; all-account
+output is documented only as a possible future config variant.
+
+## Multi-process and subagent behavior
+
+Subagents spawned via `hax -p` are separate OS processes (`src/agent_env.c`, `src/cli.c`,
+`src/main.c`) with their own `agent_session`, provider instance, pool runtime state, RR cursor,
+hard pin (none by default), and `quota_exhausted` marks. Two concurrent processes MAY select or
+fail over to the same account — no global fairness, cross-process lease, or scheduler. Shared
+`cred_store` `flock` serializes store read-modify-write and token-refresh writes so writers lose
+no updates; refresh adopts sibling-updated valid tokens already in store (existing refresh
+compare/adopt in `codex_login.c`) and never touches another process's cursor or pin.
+
+## Internal implementation seams
+
+Internal-only, bounded changes; `provider_api_key` signature, provider IDs, base URLs, model IDs,
+and wire payloads unchanged. `stream_retry.failover` and `http_auth_ops.failover` are internal
+hooks changed cleanly with every caller updated in the same cutover.
+
+1. Marker header capture (`src/transport/http.h`, `src/transport/http.c`):
+   - Add `char rate_limit_reached_type[64];` to `struct http_response` and `sse_request_state`
+     (fixed storage, no heap allocation), initialized `""` and copied beside `retry_after_ms`.
+   - In `capture_sse_header` (`src/transport/http.c:216`) match header name
+     `x-codex-rate-limit-reached-type` case-insensitively, trim OWS, and copy trimmed values of
+     1..63 bytes NUL-terminated; leave `""` for empty or >63-byte values (never truncated into a
+     valid marker). Non-2xx `error_body` capture unchanged.
+2. Response evidence bridge (`http.h`, `stream_retry.h/.c`, `http_provider.h/.c`):
+   - Define `struct http_quota_evidence` in `src/transport/http.h` with fields `long status`,
+     `int died_midstream`, `const char *rate_limit_marker` (NULL when empty), and
+     `const char *error_body` (points to `response.error_body`, alive at failover call site).
+   - Change `stream_retry.failover` (`src/providers/stream_retry.h`/`stream_retry.c`) to return
+     `int` and take `void *ctx`, `const struct http_quota_evidence *evidence`,
+     `http_tick_cb tick`, and `void *tick_user` (replacing bare `status` plus error string).
+     `stream_retry_run` passes populated evidence, keeping `recover` before `failover`.
+   - `http_auth_ops.failover` takes same evidence pointer; `stream_auth_failover`
+     (`src/providers/http_provider.c:355`) forwards it. Update comments to credential-quota-only.
+3. Pure classifier and route table:
+   - In `codex_auth.h`/`codex_auth.c` define `enum codex_quota_verdict` with enumerators
+     `CODEX_QUOTA_NOT_ELIGIBLE = 0` and `CODEX_QUOTA_CREDENTIAL_ELIGIBLE = 1`, and pure function
+     `enum codex_quota_verdict codex_classify_quota(const struct http_quota_evidence *evidence)`.
+     Returns `CODEX_QUOTA_CREDENTIAL_ELIGIBLE` iff non-NULL `evidence` has `status == 429`,
+     `died_midstream == 0`, and exact allow-listed `rate_limit_marker`.
+   - Static-key route table keyed by exact route provider ID has every row disabled in v1
+     (including `openai`); custom routes never read `openai` or `codex` rows.
+4. Preferred vs hard pin seam (`src/provider.h`, `http_provider.h/.c`, `codex_auth.c`,
+   `src/agent_core.h/.c`, callers):
+   - Keep `provider_pin_account` / `http_auth_ops.pin_account` for explicit `/accounts pin`
+     (`pin_explicit = 1`, moves `account_pin`). Passing `NULL` account to `pin_account` clears
+     `pin_explicit` to 0 for `/accounts unpin` (exposed via `provider_pin_account(provider, NULL)`),
+     without disabling pool entries.
+   - Add `enum provider_preferred_result` in `src/provider.h` (`PROVIDER_PREFERRED_OK`,
+     `PROVIDER_PREFERRED_MISSING`, `PROVIDER_PREFERRED_UNAVAILABLE`), provider hook
+     `set_preferred_account(struct provider *, const char *key)` returning that enum,
+     `http_auth_ops.set_preferred(void *auth, const char *key)` (forwarded by `http_provider.c`,
+     default `OK` when NULL), and inline `provider_set_preferred_account`.
+   - `codex_auth` `set_preferred` implements Section 7's four rules (adopting live `auth` with
+     refresh, setting `account_pin` and `pin_explicit = 0`, queuing mismatch notice for `MISSING`
+     and multi-match). Non-pool providers default to `OK`.
+   - `agent_session_prepare_resumed` (`src/agent_core.h:167`, `src/agent_core.c:556`) changes
+     `void` -> `int` (`0` continue, `-1` fail-closed). Replace `provider_pin_account` at 561-564
+     with `provider_set_preferred_account` on non-empty `recorded->account` (else `OK`). On
+     `UNAVAILABLE`, return `-1` with error BEFORE `session_log_resume` (`:566`). Else run
+     `session_log_resume(recorded->account)` and staged `session_log_set_meta` (`:570-572`) with
+     `provider_account_id(provider)`; return `0`.
+   - Update callers `src/agent.c:592`, `src/agent.c:1079`, `src/oneshot.c:280`, and
+     `tests/test_agent_core.c` to abort resume on `-1`, and drain `rotation_notice` after resume
+     in interactive and one-shot paths.
+5. Top-level turn hook (`src/provider.h`, `http_provider.h/.c`, `src/agent_loop.c:455`):
+   - Add `begin_user_turn` on `struct provider` (`provider_begin_user_turn` inline wrapper) and
+     `http_auth_ops`, forwarded by `http_provider.c`.
+   - In `agent_loop_run` call `provider_begin_user_turn(params->provider)` immediately before
+     `loop_run_active(params, result)` (`src/agent_loop.c:458`) only when `!params->continued`.
+     Covers interactive (`src/agent.c:1267`) and one-shot `hax -p` without advancing on tool
+     round-trips, in-loop compaction, transport retries, or `continued` internal loops.
+6. Bounded failover in `codex_auth` (`codex_auth_failover` and `stream_retry.c`):
+   - Return 0 when `codex_classify_quota(evidence) != CODEX_QUOTA_CREDENTIAL_ELIGIBLE` or
+     `session->pin_explicit`. Otherwise mark current `quota_exhausted` in memory and pick next
+     enabled entry not `quota_exhausted` (never `codex_account_pool_next(..., SIZE_MAX)`). At most
+     `pool.count` credentials serve per pass, bounding `attempt--; continue;` in `stream_retry.c`.
+   - Successful switch calls `adopt_pool_account` (in-memory `pool.active` and live `auth` only),
+     sets `rotation_notice` once to `codex: switched to account <label>`, and leaves `account_pin`
+     untouched (D4). When none remains set exhaustion state so `error_message` returns the single
+     route `codex` exhaustion summary rather than one more raw 429 body. In-memory `quota_exhausted`
+     marks are per provider session and persist across turns until restart or explicit reload.
+7. Static-key pool seam: generic `http_auth_source` per `api_key_pool_env` rules in Route model
+   (constructed in `http_provider_new`, `ops->failover`/`recover` return 0 in v1).
+8. Store/pool helpers: `codex_accounts.c` indexes/upserts/removes by pool key, adds
+   `codex_accounts_resolve_target` and `codex_accounts_parse_command`; `codex_login.c` upserts
+   composite and `codex_logout_run(void)` is active-only. Method, URL, model, `request.body`, and
+   `session-id` stay fixed on wire; only `Authorization`/`chatgpt-account-id` follow serving key.
+
+## Prior art (non-normative)
+
+Concepts and test vectors were compared with oh-my-pi (`can1357/oh-my-pi` commit
+`81f4b5a834ee9fa9eb8c17b1489f5910d0c891f0`, TypeScript/Bun); no code is reused. Inspected
+reference paths cover composite `(email, workspace)` identity, usage-limit and force-refresh
+rotation vectors, rate-limit classification, and in-memory rotation state. Files inspected:
+
+- `packages/ai/test/auth-storage-codex-workspace-identity.test.ts`
+- `packages/ai/test/auth-storage-force-refresh-rotate.test.ts`
+- `packages/ai/test/rate-limit-utils.test.ts`
+- `packages/ai/src/error/rate-limit.ts` and `packages/ai/src/auth/rotation.ts`
+
+Explicitly NOT copied from OMP: bare-429 fallback rotation, persistent cooldown/ranking state
+across processes, OMP's session schema, and cross-process account scheduling. External tests were
+inspected as source text only, never run, and are not evidence about HAX or live Codex backends.

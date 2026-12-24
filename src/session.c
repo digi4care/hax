@@ -321,6 +321,7 @@ void session_meta_free(struct session_meta *meta)
     free(meta->model);
     free(meta->effort);
     free(meta->preset);
+    free(meta->account);
     memset(meta, 0, sizeof(*meta));
 }
 
@@ -448,6 +449,7 @@ struct session_log {
     char *model_label;
     char *effort;
     char *preset;
+    char *account;
 };
 
 /* Selection fields survive /new; identity and writer state do not. */
@@ -498,7 +500,7 @@ static FILE *open_session_file(const char *path, enum session_file_mode mode);
 
 struct session_log *session_log_open(const char *provider, const char *model,
                                      const char *model_label, const char *effort,
-                                     const char *preset)
+                                     const char *preset, const char *account)
 {
     if (sessions_disabled())
         return NULL;
@@ -508,6 +510,7 @@ struct session_log *session_log_open(const char *provider, const char *model,
     log->model_label = model_label ? xstrdup(model_label) : NULL;
     log->effort = effort ? xstrdup(effort) : NULL;
     log->preset = (preset && *preset) ? xstrdup(preset) : NULL;
+    log->account = account ? xstrdup(account) : NULL;
     if (prepare_fresh_session(log) < 0) {
         session_log_close(log);
         return NULL;
@@ -516,7 +519,7 @@ struct session_log *session_log_open(const char *provider, const char *model,
 }
 
 struct session_log *session_log_resume(const char *path, const char *provider, const char *model,
-                                       const char *effort, const char *preset,
+                                       const char *effort, const char *preset, const char *account,
                                        size_t loaded_item_count)
 {
     if (sessions_disabled())
@@ -536,6 +539,7 @@ struct session_log *session_log_resume(const char *path, const char *provider, c
     log->model = model ? xstrdup(model) : NULL;
     log->effort = effort ? xstrdup(effort) : NULL;
     log->preset = (preset && *preset) ? xstrdup(preset) : NULL;
+    log->account = account ? xstrdup(account) : NULL;
     return log;
 }
 
@@ -630,6 +634,7 @@ json_t *session_header_to_json(const struct session_header *header)
                              differing_model_label(header->model_label, header->model));
     json_set_optional_string(object, "effort", header->effort);
     json_set_optional_string(object, "preset", header->preset);
+    json_set_optional_string(object, "account", header->account);
 
     /* Probed when the record is built — at file materialization, so the position recorded is
      * the one the conversation actually started from, and runs that never send a message pay
@@ -664,6 +669,7 @@ static int write_header(struct session_log *log)
         .model_label = log->model_label,
         .effort = log->effort,
         .preset = log->preset,
+        .account = log->account,
     };
     json_t *object = session_header_to_json(&header);
     int result = write_json_line(log->file, object);
@@ -691,6 +697,7 @@ static int write_selection(struct session_log *log)
                              differing_model_label(log->model_label, log->model));
     json_set_optional_string(selection, "effort", log->effort);
     json_set_optional_string(selection, "preset", log->preset);
+    json_set_optional_string(selection, "account", log->account);
     int result = write_json_line(log->file, selection);
     json_decref(selection);
     return result;
@@ -721,7 +728,8 @@ void session_log_append(struct session_log *log, const struct item *items, size_
 }
 
 void session_log_set_meta(struct session_log *log, const char *provider, const char *model,
-                          const char *model_label, const char *effort, const char *preset)
+                          const char *model_label, const char *effort, const char *preset,
+                          const char *account)
 {
     if (!log)
         return;
@@ -732,7 +740,8 @@ void session_log_set_meta(struct session_log *log, const char *provider, const c
 
     if (optional_strings_equal(log->provider, provider) &&
         optional_strings_equal(log->model, model) && optional_strings_equal(log->effort, effort) &&
-        optional_strings_equal(log->preset, preset))
+        optional_strings_equal(log->preset, preset) &&
+        optional_strings_equal(log->account, account))
         return;
 
     free(log->provider);
@@ -743,6 +752,8 @@ void session_log_set_meta(struct session_log *log, const char *provider, const c
     log->effort = effort ? xstrdup(effort) : NULL;
     free(log->preset);
     log->preset = (preset && *preset) ? xstrdup(preset) : NULL;
+    free(log->account);
+    log->account = (account && *account) ? xstrdup(account) : NULL;
 
     /* Defer the record until this selection produces an item. */
     if (log->header_written)
@@ -786,12 +797,18 @@ void session_log_close(struct session_log *log)
     free(log->model_label);
     free(log->effort);
     free(log->preset);
+    free(log->account);
     free(log);
 }
 
 const char *session_log_path(const struct session_log *log)
 {
     return log ? log->path : NULL;
+}
+
+const char *session_log_account(const struct session_log *log)
+{
+    return log ? log->account : NULL;
 }
 
 const char *session_log_resume_hint(const struct session_log *log)
@@ -916,6 +933,7 @@ int session_fork_file(const char *source_path, const struct item *items, size_t 
                          differing_model_label(selection->model_label, selection->model));
     set_or_delete_string(header, "effort", selection->effort);
     set_or_delete_string(header, "preset", selection->preset);
+    set_or_delete_string(header, "account", selection->account);
 
     destination_path = fork_session_path(source_path, filename_time, uuid);
     destination_fd = open(destination_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
@@ -1021,6 +1039,8 @@ static void apply_selection_record(struct session_meta *meta, const json_t *obje
     meta->effort = json_dup_string(object, "effort");
     free(meta->preset);
     meta->preset = json_dup_string(object, "preset");
+    free(meta->account);
+    meta->account = json_dup_string(object, "account");
 }
 
 static FILE *open_session_reader(const char *path)

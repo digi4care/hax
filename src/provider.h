@@ -200,6 +200,12 @@ void model_probe_clear(struct model_probe *probe);
 
 struct model_meta; /* model_meta.h; opaque provider-owned storage */
 
+enum provider_preferred_result {
+    PROVIDER_PREFERRED_OK,
+    PROVIDER_PREFERRED_MISSING,     /* saved binding absent or dead; serving fallback adopted */
+    PROVIDER_PREFERRED_UNAVAILABLE, /* saved binding temporarily unreachable; resume fails */
+};
+
 struct provider {
     const char *name;
     /* Stable selectable id (the factory name). Reasoning provenance and replay matching must use
@@ -241,6 +247,21 @@ struct provider {
     void (*destroy)(struct provider *provider);
     /* Every destroy callback must call model_meta_release before freeing the provider. */
     struct model_meta *meta;
+    /* Optional credential-pool hooks, all NULL for providers without a managed account pool.
+     * The pinned account id this session runs under (borrowed, NULL when unknown); an explicit
+     * switch to a stored account (0 adopted, -1 unknown/disabled — never an implicit fallback);
+     * and draining a transient user-facing notice such as an account switch (owned, NULL when
+     * none). */
+    const char *(*account_id)(const struct provider *provider);
+    int (*pin_account)(struct provider *provider, const char *account_id);
+    int (*is_hard_pinned)(const struct provider *provider);
+    char *(*take_notice)(struct provider *provider);
+    /* Resume binding (`pin_account(provider, NULL)` unpins a hard pin without disabling pool
+     * entries). `begin_user_turn` runs once before each top-level user turn, never on tool
+     * round-trips or `continued` loops. */
+    enum provider_preferred_result (*set_preferred_account)(struct provider *provider,
+                                                            const char *account_id);
+    void (*begin_user_turn)(struct provider *provider);
 };
 
 /* Prepared provider availability check. A NULL `url` makes `available` the immediate verdict;
@@ -262,6 +283,39 @@ const char *provider_canonical_id(const char *name);
 
 /* Provenance identity: the stable id, or the display name for bare providers without one. */
 const char *provider_stable_id(const struct provider *provider);
+
+static inline const char *provider_account_id(const struct provider *provider)
+{
+    return provider->account_id ? provider->account_id(provider) : NULL;
+}
+
+static inline int provider_pin_account(struct provider *provider, const char *account_id)
+{
+    return provider->pin_account ? provider->pin_account(provider, account_id) : -1;
+}
+
+static inline char *provider_take_notice(struct provider *provider)
+{
+    return provider->take_notice ? provider->take_notice(provider) : NULL;
+}
+
+static inline int provider_is_hard_pinned(const struct provider *provider)
+{
+    return provider->is_hard_pinned ? provider->is_hard_pinned(provider) : 0;
+}
+
+static inline enum provider_preferred_result
+provider_set_preferred_account(struct provider *provider, const char *account_id)
+{
+    return provider->set_preferred_account ? provider->set_preferred_account(provider, account_id)
+                                           : PROVIDER_PREFERRED_OK;
+}
+
+static inline void provider_begin_user_turn(struct provider *provider)
+{
+    if (provider->begin_user_turn)
+        provider->begin_user_turn(provider);
+}
 
 /* Whether an item's recorded provenance names this provider/model pair. Sessions written by
  * earlier versions may carry a former provider id, so both sides are canonicalized. */

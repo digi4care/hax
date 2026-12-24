@@ -416,7 +416,7 @@ static void test_loop_passes_conversation_id_to_provider(void)
 {
     setenv("XDG_STATE_HOME", t_tempdir(), 1);
     unsetenv("HAX_NO_SESSION");
-    struct session_log *slog = session_log_open("test", "model", NULL, NULL, NULL);
+    struct session_log *slog = session_log_open("test", "model", NULL, NULL, NULL, NULL);
     EXPECT(slog != NULL);
 
     struct agent_session session;
@@ -1574,6 +1574,98 @@ static void test_loop_injects_finished_task_note(void)
     task_registry_shutdown();
 }
 
+static int begin_user_turn_calls;
+static void count_begin_user_turn(struct provider *p)
+{
+    (void)p;
+    begin_user_turn_calls++;
+}
+
+static int cadence_turn;
+static int cadence_stream_calls;
+
+/* Like chain_stream but runs two tool round-trips per user turn so one turn drives 3 stream calls
+ * (chain_stream finishes after a single tool round-trip). */
+static int cadence_stream(struct provider *p, const struct context *ctx, const char *model,
+                          stream_cb cb, void *user, http_tick_cb tick, void *tick_user)
+{
+    (void)p;
+    (void)model;
+    (void)tick;
+    (void)tick_user;
+    EXPECT(ctx != NULL);
+    cadence_turn++;
+    cadence_stream_calls++;
+    if (cadence_turn <= 2)
+        emit_tool_call(cb, user, cadence_turn == 1 ? "cad1" : "cad2");
+    else
+        emit_text(cb, user, "finished");
+    emit_done(cb, user, usage_tokens(10 * cadence_turn, 2));
+    return 0;
+}
+
+static void test_begin_user_turn_cadence(void)
+{
+    /* continued == 0: exactly one begin_user_turn for the whole turn across >=3 stream calls. */
+    struct agent_session session;
+    session_init(&session);
+    session_enable_tools(&session);
+    agent_session_add_user(&session, "turn 1");
+    struct provider provider = {
+        .name = "test", .stream = cadence_stream, .begin_user_turn = count_begin_user_turn};
+    struct loop_test_ctx ctx = {0};
+    cadence_turn = 0;
+    cadence_stream_calls = 0;
+    begin_user_turn_calls = 0;
+    struct agent_loop_result result = run_chain(&session, &provider, &ctx, 0);
+    EXPECT(result.outcome == AGENT_LOOP_COMPLETE);
+    EXPECT(cadence_stream_calls >= 3);
+    EXPECT(ctx.tools_run == 2);
+    EXPECT(begin_user_turn_calls == 1);
+    agent_loop_result_destroy(&result);
+
+    /* Turn 2 on the same provider/session advances once; turn 3 advances once more. */
+    cadence_turn = 0;
+    ctx.tools_run = 0;
+    agent_session_add_user(&session, "turn 2");
+    result = run_chain(&session, &provider, &ctx, 0);
+    EXPECT(result.outcome == AGENT_LOOP_COMPLETE);
+    EXPECT(cadence_stream_calls >= 6);
+    EXPECT(ctx.tools_run == 2);
+    EXPECT(begin_user_turn_calls == 2);
+    agent_loop_result_destroy(&result);
+
+    cadence_turn = 0;
+    agent_session_add_user(&session, "turn 3");
+    result = run_chain(&session, &provider, &ctx, 0);
+    EXPECT(result.outcome == AGENT_LOOP_COMPLETE);
+    EXPECT(begin_user_turn_calls == 3);
+    agent_loop_result_destroy(&result);
+
+    /* Continuation on the same session must not fire begin_user_turn again. */
+    ctx.continued = 1;
+    cadence_turn = 0;
+    result = run_chain(&session, &provider, &ctx, 0);
+    EXPECT(begin_user_turn_calls == 3);
+    agent_loop_result_destroy(&result);
+    agent_session_free(&session);
+
+    /* continued != 0: zero begin_user_turn calls. */
+    struct agent_session session2;
+    session_init(&session2);
+    session_enable_tools(&session2);
+    agent_session_add_user(&session2, "start");
+    struct provider provider2 = {
+        .name = "test", .stream = chain_stream, .begin_user_turn = count_begin_user_turn};
+    struct loop_test_ctx ctx2 = {.continued = 1};
+    chain_turn = 0;
+    chain_two_tools = 0;
+    begin_user_turn_calls = 0;
+    struct agent_loop_result result2 = run_chain(&session2, &provider2, &ctx2, 0);
+    EXPECT(begin_user_turn_calls == 0);
+    agent_loop_result_destroy(&result2);
+    agent_session_free(&session2);
+}
 int main(void)
 {
     /* Outside any repository, so recorded sessions neither run git nor depend on the checkout. */
@@ -1592,6 +1684,7 @@ int main(void)
     test_loop_records_usage_per_served_attempt();
     test_empty_cancel_leaves_no_trace();
     test_loop_runs_tool_chain();
+    test_begin_user_turn_cadence();
     test_loop_enforces_max_turns();
     test_loop_cancels_tool_batch();
     test_loop_cancel_still_refuses_disabled_tool();

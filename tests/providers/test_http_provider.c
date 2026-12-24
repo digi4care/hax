@@ -6,6 +6,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 
 #include "catalog.h"
@@ -1270,6 +1275,568 @@ out:
     free(past_cap);
 }
 
+/* T-KP-01(b)/(c): no pool -> legacy key unchanged; def->auth_source ignores pool. */
+static void test_key_pool_basic_modes(void)
+{
+    setenv("KP_LEGACY", "sk-legacy-plain", 1);
+    const char *no_pool_cfgs[] = {
+        "{\"providers\": {\"kp2\": {}}}",
+        "{\"providers\": {\"kp2\": {\"api_key_pool_env\": \"\"}}}",
+    };
+    for (size_t i = 0; i < 2; i++) {
+        EXPECT(config_load(no_pool_cfgs[i]) == 0);
+        struct provider_def def2 = {
+            .id = "kp2", .base_url = "http://example.invalid/v1", .api_key_env = "KP_LEGACY"};
+        struct provider *p2 = http_provider_new(&def2);
+        EXPECT(p2 != NULL);
+        if (p2) {
+            const struct http_auth_source *auth2 = http_provider_auth(p2);
+            EXPECT(auth2 != NULL && auth2->ops == NULL);
+            EXPECT(http_provider_api_key(p2) != NULL &&
+                   strcmp(http_provider_api_key(p2), "sk-legacy-plain") == 0);
+            EXPECT(http_provider_has_api_key(p2) == 1);
+            EXPECT(provider_account_id(p2) == NULL);
+            struct provider_availability avail = {0};
+            http_provider_availability(&def2, &avail);
+            EXPECT(avail.available == 1);
+            provider_availability_clear(&avail);
+            p2->destroy(p2);
+        }
+        EXPECT(config_load(NULL) == 0);
+    }
+    unsetenv("KP_LEGACY");
+
+    setenv("OPENAI_KEY_ALT", "sk-alt-secret", 1);
+    EXPECT(config_load("{\"providers\": {\"fa\": {\"api_key_pool_env\": \"OPENAI_KEY_ALT\"}}}") ==
+           0);
+    struct fake_auth fake = {0};
+    fake_auth_next = &fake;
+    struct provider_def def3 = {
+        .id = "fa", .base_url = "http://127.0.0.1:1", .auth_source = fake_auth_source};
+    struct provider *p3 = http_provider_new(&def3);
+    EXPECT(p3 != NULL);
+    if (p3) {
+        const struct http_auth_source *auth3 = http_provider_auth(p3);
+        EXPECT(auth3 != NULL && auth3->ops == &FAKE_AUTH_OPS && auth3->state == &fake);
+        EXPECT(provider_account_id(p3) == NULL);
+        EXPECT(http_provider_api_key(p3) == NULL);
+        EXPECT(provider_pin_account(p3, "OPENAI_KEY_ALT") == -1);
+        p3->destroy(p3);
+    }
+    EXPECT(fake.destroyed == 1);
+    fake_auth_next = NULL;
+    EXPECT(config_load(NULL) == 0);
+    unsetenv("OPENAI_KEY_ALT");
+}
+
+/* T-KP-01(a): pool attaches on static-key route, picks exact env names, never leaks secret. */
+static void test_key_pool_basic_attach(void)
+{
+    setenv("OPENAI_KEY_ALT", "sk-alt-secret", 1);
+    unsetenv("OPENAI_KEY_MAIN");
+    EXPECT(config_load("{\"providers\": {\"kp\": {\"api_key_pool_env\": \" OPENAI_KEY_MAIN , "
+                       ",OPENAI_KEY_ALT,\"}}}") == 0);
+    struct provider_def def = {.id = "kp", .base_url = "http://example.invalid/v1"};
+    struct provider *p = http_provider_new(&def);
+    EXPECT(p != NULL);
+    if (p) {
+        const struct http_auth_source *auth = http_provider_auth(p);
+        EXPECT(auth != NULL && auth->ops != NULL);
+        EXPECT(auth->ops->prepare != NULL && auth->ops->headers != NULL);
+        EXPECT(provider_account_id(p) != NULL &&
+               strcmp(provider_account_id(p), "OPENAI_KEY_ALT") == 0);
+        EXPECT(auth->ops->account_id != NULL &&
+               strcmp(auth->ops->account_id(auth->state), "OPENAI_KEY_ALT") == 0);
+        /* Pool secrets are served only via auth headers, never provider->api_key. */
+        EXPECT(http_provider_api_key(p) == NULL);
+        EXPECT(http_provider_has_api_key(p) == 0);
+        char **headers = auth->ops->headers(auth->state, "conv-a", 1);
+        EXPECT(headers != NULL && headers[0] != NULL &&
+               strcmp(headers[0], "Authorization: Bearer sk-alt-secret") == 0);
+        string_array_free(headers);
+        struct provider_availability avail = {0};
+        http_provider_availability(&def, &avail);
+        EXPECT(avail.available == 1);
+        provider_availability_clear(&avail);
+        p->destroy(p);
+    }
+
+    /* Both env names resolve under round-robin: OWS and empty tokens trimmed/skipped. */
+    setenv("OPENAI_KEY_MAIN", "sk-main-secret", 1);
+    EXPECT(config_load("{\"providers\": {\"kp\": {\"api_key_pool_env\": \" OPENAI_KEY_MAIN , "
+                       ",OPENAI_KEY_ALT,\", \"accounts\": {\"strategy\": \"round-robin\"}}}}") ==
+           0);
+    struct provider *p2 = http_provider_new(&def);
+    EXPECT(p2 != NULL);
+    if (p2) {
+        EXPECT(strcmp(provider_account_id(p2), "OPENAI_KEY_MAIN") == 0);
+        provider_begin_user_turn(p2);
+        EXPECT(strcmp(provider_account_id(p2), "OPENAI_KEY_MAIN") == 0);
+        provider_begin_user_turn(p2);
+        EXPECT(strcmp(provider_account_id(p2), "OPENAI_KEY_ALT") == 0);
+        provider_begin_user_turn(p2);
+        EXPECT(strcmp(provider_account_id(p2), "OPENAI_KEY_MAIN") == 0);
+        p2->destroy(p2);
+    }
+    EXPECT(config_load(NULL) == 0);
+    unsetenv("OPENAI_KEY_MAIN");
+    unsetenv("OPENAI_KEY_ALT");
+}
+
+static void test_key_pool_basic(void)
+{
+    test_key_pool_basic_attach();
+    test_key_pool_basic_modes();
+}
+
+/* T-KP-02 availability reason naming both env vars. */
+static void test_key_pool_availability_reason(void)
+{
+    unsetenv("K_MAIN");
+    unsetenv("K_ALT");
+    EXPECT(config_load("{\"providers\": {\"kp\": {\"api_key_pool_env\": \"K_MAIN,K_ALT\"}}}") == 0);
+    struct provider_def def = {.id = "kp", .base_url = "http://example.invalid/v1"};
+    struct provider_availability avail = {0};
+    http_provider_availability(&def, &avail);
+    EXPECT(avail.available == 0);
+    EXPECT(avail.reason != NULL);
+    if (avail.reason) {
+        EXPECT(strstr(avail.reason, "K_MAIN") != NULL);
+        EXPECT(strstr(avail.reason, "K_ALT") != NULL);
+    }
+    provider_availability_clear(&avail);
+    EXPECT(config_load(NULL) == 0);
+}
+
+static void expect_auth_header(const struct http_auth_source *auth, const char *expected)
+{
+    char **headers = auth->ops->headers(auth->state, "conv-a", 1);
+    int found = 0;
+    for (char **h = headers; h && *h; h++)
+        if (strcmp(*h, expected) == 0)
+            found = 1;
+    string_array_free(headers);
+    EXPECT(found);
+}
+/* T-KP-02 pin/preferred/round-robin subrequest hold. */
+static void test_key_pool_pin_preferred(void)
+{
+    setenv("K_MAIN", "vmain", 1);
+    setenv("K_ALT", "valt", 1);
+    unsetenv("HAX_ACCOUNTS_STRATEGY");
+    EXPECT(config_load("{\"providers\": {\"kp\": {\"api_key_pool_env\": \"K_MAIN,K_ALT\", "
+                       "\"accounts\": {\"strategy\": \"round-robin\"}}}}") == 0);
+    struct provider_def def = {.id = "kp", .base_url = "http://example.invalid/v1"};
+    struct provider *p = http_provider_new(&def);
+    EXPECT(p != NULL);
+    if (p) {
+        const struct http_auth_source *auth = http_provider_auth(p);
+        EXPECT(strcmp(provider_account_id(p), "K_MAIN") == 0);
+        provider_begin_user_turn(p);
+        EXPECT(strcmp(provider_account_id(p), "K_MAIN") == 0);
+        provider_begin_user_turn(p);
+        EXPECT(strcmp(provider_account_id(p), "K_ALT") == 0);
+        provider_begin_user_turn(p);
+        EXPECT(strcmp(provider_account_id(p), "K_MAIN") == 0);
+        /* Subrequest header/prepare calls never advance the round-robin cursor. */
+        for (int i = 0; i < 3; i++) {
+            EXPECT(auth->ops->prepare(auth->state, 1, NULL, NULL) == 0);
+            expect_auth_header(auth, "Authorization: Bearer vmain");
+            EXPECT(strcmp(provider_account_id(p), "K_MAIN") == 0);
+        }
+
+        EXPECT(provider_set_preferred_account(p, "K_OTHER") == PROVIDER_PREFERRED_MISSING);
+        EXPECT(strcmp(provider_account_id(p), "K_MAIN") == 0);
+        EXPECT(provider_set_preferred_account(p, "K_ALT") == PROVIDER_PREFERRED_OK);
+        EXPECT(provider_is_hard_pinned(p) == 0);
+        EXPECT(strcmp(provider_account_id(p), "K_ALT") == 0);
+
+        EXPECT(provider_pin_account(p, "K_OTHER") == -1);
+        EXPECT(auth->ops->pin_account(auth->state, "K_OTHER") == -1);
+        EXPECT(provider_is_hard_pinned(p) == 0);
+        EXPECT(strcmp(provider_account_id(p), "K_ALT") == 0);
+
+        EXPECT(provider_pin_account(p, "K_ALT") == 0);
+        EXPECT(provider_is_hard_pinned(p) == 1);
+        provider_begin_user_turn(p);
+        provider_begin_user_turn(p);
+        EXPECT(strcmp(provider_account_id(p), "K_ALT") == 0);
+        expect_auth_header(auth, "Authorization: Bearer valt");
+
+        EXPECT(provider_pin_account(p, NULL) == 0);
+        EXPECT(provider_is_hard_pinned(p) == 0);
+        EXPECT(strcmp(provider_account_id(p), "K_ALT") == 0);
+        p->destroy(p);
+    }
+    EXPECT(config_load(NULL) == 0);
+    unsetenv("K_MAIN");
+    unsetenv("K_ALT");
+}
+
+/* failover strategy never advances */
+static void test_key_pool_failover_strategy(void)
+{
+    setenv("K_MAIN", "vmain", 1);
+    setenv("K_ALT", "valt", 1);
+    EXPECT(config_load("{\"providers\": {\"kp\": {\"api_key_pool_env\": \"K_MAIN,K_ALT\"}}}") == 0);
+    struct provider_def def = {.id = "kp", .base_url = "http://example.invalid/v1"};
+    struct provider *p = http_provider_new(&def);
+    EXPECT(p != NULL);
+    if (p) {
+        EXPECT(strcmp(provider_account_id(p), "K_MAIN") == 0);
+        provider_begin_user_turn(p);
+        EXPECT(strcmp(provider_account_id(p), "K_MAIN") == 0);
+        p->destroy(p);
+    }
+    EXPECT(config_load(NULL) == 0);
+    unsetenv("K_MAIN");
+    unsetenv("K_ALT");
+}
+
+/* unset env skipped in RR */
+static void test_key_pool_skip_unset(void)
+{
+    unsetenv("K_MAIN");
+    setenv("K_ALT", "valt", 1);
+    EXPECT(config_load("{\"providers\": {\"kp\": {\"api_key_pool_env\": \"K_MAIN,K_ALT\", "
+                       "\"accounts\": {\"strategy\": \"round-robin\"}}}}") == 0);
+    struct provider_def def = {.id = "kp", .base_url = "http://example.invalid/v1"};
+    struct provider *p = http_provider_new(&def);
+    EXPECT(p != NULL);
+    if (p) {
+        /* initial resolves K_ALT */
+        EXPECT(strcmp(provider_account_id(p), "K_ALT") == 0);
+        provider_begin_user_turn(p);
+        /* still K_ALT (no other non-empty) */
+        EXPECT(strcmp(provider_account_id(p), "K_ALT") == 0);
+        p->destroy(p);
+    }
+    EXPECT(config_load(NULL) == 0);
+    unsetenv("K_ALT");
+}
+
+/* T-KP-02(2)/(3): failover strategy holds selection; 401/403/429 failover & recover never
+ * switch. */
+static void test_key_pool_failover_429_marker(void)
+{
+    setenv("K_MAIN", "vmain", 1);
+    setenv("K_ALT", "valt", 1);
+    unsetenv("HAX_ACCOUNTS_STRATEGY");
+    EXPECT(config_load("{\"providers\": {\"kp\": {\"api_key_pool_env\": \"K_MAIN,K_ALT\"}}}") == 0);
+    struct provider_def def = {.id = "kp", .base_url = "http://example.invalid/v1"};
+    struct provider *p = http_provider_new(&def);
+    EXPECT(p != NULL);
+    if (p) {
+        const struct http_auth_source *auth = http_provider_auth(p);
+        EXPECT(strcmp(provider_account_id(p), "K_MAIN") == 0);
+        for (int turn = 0; turn < 3; turn++) {
+            provider_begin_user_turn(p);
+            EXPECT(strcmp(provider_account_id(p), "K_MAIN") == 0);
+        }
+
+        struct http_quota_evidence ev = {.status = 401, .died_midstream = 0};
+        EXPECT(auth->ops->failover(auth->state, &ev, NULL, NULL) == 0);
+        EXPECT(strcmp(provider_account_id(p), "K_MAIN") == 0);
+        ev.status = 403;
+        EXPECT(auth->ops->failover(auth->state, &ev, NULL, NULL) == 0);
+        EXPECT(strcmp(provider_account_id(p), "K_MAIN") == 0);
+        ev.status = 429;
+        ev.rate_limit_marker = NULL;
+        EXPECT(auth->ops->failover(auth->state, &ev, NULL, NULL) == 0);
+        EXPECT(strcmp(provider_account_id(p), "K_MAIN") == 0);
+        ev.rate_limit_marker = "workspace_owner_usage_limit_reached";
+        EXPECT(auth->ops->failover(auth->state, &ev, NULL, NULL) == 0);
+        EXPECT(strcmp(provider_account_id(p), "K_MAIN") == 0);
+
+        int retried = 0;
+        EXPECT(auth->ops->recover(auth->state, &retried, NULL, NULL) == 0);
+        EXPECT(retried == 0);
+        EXPECT(auth->ops->recover(auth->state, &retried, NULL, NULL) == 0);
+        EXPECT(retried == 0);
+        EXPECT(strcmp(provider_account_id(p), "K_MAIN") == 0);
+        expect_auth_header(auth, "Authorization: Bearer vmain");
+        p->destroy(p);
+    }
+    EXPECT(config_load(NULL) == 0);
+    unsetenv("K_MAIN");
+    unsetenv("K_ALT");
+}
+/* T-RR-04: two routes independent. */
+static void test_two_route_isolation(void)
+{
+    setenv("SHARED_POOL_KEY", "sharedval", 1);
+    setenv("ZEN_ALT", "zenalt", 1);
+    setenv("GO_ALT", "goalt", 1);
+    unsetenv("HAX_ACCOUNTS_STRATEGY");
+    /* Global round-robin; go overrides with failover (route beats global strategy). */
+    EXPECT(config_load("{\"accounts\": {\"strategy\": \"round-robin\"}, \"providers\": {"
+                       "\"zen\": {\"base_url\": \"http://127.0.0.1:1/v1\", "
+                       "\"api_key_pool_env\": \"SHARED_POOL_KEY,ZEN_ALT\"}, "
+                       "\"go\": {\"base_url\": \"http://127.0.0.1:2/v1\", "
+                       "\"api_key_pool_env\": \"SHARED_POOL_KEY,GO_ALT\", "
+                       "\"accounts\": {\"strategy\": \"failover\"}}}}") == 0);
+    struct provider_def defz = {.id = "zen", .base_url = "http://127.0.0.1:1/v1"};
+    struct provider_def defg = {.id = "go", .base_url = "http://127.0.0.1:2/v1"};
+    struct provider *pz = http_provider_new(&defz);
+    struct provider *pg = http_provider_new(&defg);
+    EXPECT(pz && pg);
+    if (pz && pg) {
+        EXPECT(http_provider_auth(pz)->state != http_provider_auth(pg)->state);
+        EXPECT(strcmp(provider_account_id(pz), "SHARED_POOL_KEY") == 0);
+        EXPECT(strcmp(provider_account_id(pg), "SHARED_POOL_KEY") == 0);
+
+        /* zen inherits global round-robin and rotates on turn 2; go holds on failover override. */
+        provider_begin_user_turn(pz);
+        EXPECT(strcmp(provider_account_id(pz), "SHARED_POOL_KEY") == 0);
+        provider_begin_user_turn(pg);
+        provider_begin_user_turn(pz);
+        EXPECT(strcmp(provider_account_id(pz), "ZEN_ALT") == 0);
+        provider_begin_user_turn(pg);
+        provider_begin_user_turn(pg);
+        EXPECT(strcmp(provider_account_id(pg), "SHARED_POOL_KEY") == 0);
+
+        /* Pinning zen back to SHARED_POOL_KEY then ZEN_ALT never disturbs go. */
+        EXPECT(provider_pin_account(pz, "SHARED_POOL_KEY") == 0);
+        EXPECT(strcmp(provider_account_id(pz), "SHARED_POOL_KEY") == 0);
+        EXPECT(strcmp(provider_account_id(pg), "SHARED_POOL_KEY") == 0);
+        EXPECT(provider_pin_account(pz, "ZEN_ALT") == 0);
+        EXPECT(provider_is_hard_pinned(pz) == 1);
+        provider_begin_user_turn(pz);
+        EXPECT(strcmp(provider_account_id(pz), "ZEN_ALT") == 0);
+        EXPECT(strcmp(provider_account_id(pg), "SHARED_POOL_KEY") == 0);
+        EXPECT(strcmp(http_provider_base_url(pz), "http://127.0.0.1:1/v1") == 0);
+        EXPECT(strcmp(http_provider_base_url(pg), "http://127.0.0.1:2/v1") == 0);
+        pz->destroy(pz);
+        pg->destroy(pg);
+    }
+    EXPECT(config_load(NULL) == 0);
+    unsetenv("SHARED_POOL_KEY");
+    unsetenv("ZEN_ALT");
+    unsetenv("GO_ALT");
+}
+struct wire_capture {
+    char req[LOOPBACK_REQUEST_CAPACITY];
+    int rc;
+    int n_errors;
+    enum api_error_kind kind;
+    char log_message[256];
+    int served;
+};
+
+static void wire_pool_stream_once(const char *id, const char *api, const char *pin_env,
+                                  const char *response, struct wire_capture *out)
+{
+    memset(out, 0, sizeof(*out));
+    struct loopback server = {.response = response, .n_requests = 1};
+    int port = loopback_start(&server);
+    EXPECT(port > 0);
+    if (port <= 0) {
+        loopback_stop(&server);
+        return;
+    }
+    char base_url[64];
+    snprintf(base_url, sizeof(base_url), "http://127.0.0.1:%d", port);
+    struct provider_def def = {.id = id, .api = api, .base_url = base_url};
+    struct provider *p = http_provider_new(&def);
+    EXPECT(p != NULL);
+    if (p) {
+        if (pin_env)
+            EXPECT(provider_pin_account(p, pin_env) == 0);
+        struct item items[] = {{.kind = ITEM_USER_MESSAGE, .text = "hello"}};
+        struct context context = {
+            .items = items, .n_items = 1, .image_input = 1, .session_id = "conv-a"};
+        struct error_log log = {0};
+        out->rc = p->stream(p, &context, "model-id", log_error, &log, NULL, NULL);
+        out->n_errors = log.n_errors;
+        out->kind = log.kind;
+        snprintf(out->log_message, sizeof(out->log_message), "%s", log.message);
+        p->destroy(p);
+    }
+    loopback_stop(&server);
+    out->served = atomic_load(&server.served);
+    snprintf(out->req, sizeof(out->req), "%s", server.requests[0]);
+}
+
+static int get_header_value(const char *req, const char *name, char *out, size_t out_size);
+static void check_key_pool_wire_dialect(const char *id, const char *api, int messages)
+{
+    const char *sse =
+        messages ? "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,"
+                   "\"output_tokens\":0}}}\n\n"
+                   "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":"
+                   "{\"type\":\"text\",\"text\":\"\"}}\n\n"
+                   "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":"
+                   "{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"
+                   "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+                   "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},"
+                   "\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+                 : "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},"
+                   "\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    char *ok_reply = sse_reply(sse);
+    struct wire_capture first, second, unauth;
+    wire_pool_stream_once(id, api, NULL, ok_reply, &first);
+    wire_pool_stream_once(id, api, "K_ALT", ok_reply, &second);
+    wire_pool_stream_once(
+        id, api, NULL,
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno", &unauth);
+    free(ok_reply);
+
+    EXPECT(first.served == 1 && second.served == 1);
+    EXPECT(first.rc == 0 && second.rc == 0);
+    EXPECT(first.n_errors == 0 && second.n_errors == 0);
+
+    char key1[128] = {0}, key2[128] = {0}, ver1[64] = {0}, ver2[64] = {0};
+    char team1[64] = {0}, team2[64] = {0};
+    const char *auth_hdr = messages ? "x-api-key" : "Authorization";
+    const char *val1 = messages ? "sk-main-secret" : "Bearer sk-main-secret";
+    const char *val2 = messages ? "sk-alt-secret" : "Bearer sk-alt-secret";
+    EXPECT(get_header_value(first.req, auth_hdr, key1, sizeof(key1)) == 0);
+    EXPECT(get_header_value(second.req, auth_hdr, key2, sizeof(key2)) == 0);
+    EXPECT(strcmp(key1, val1) == 0 && strcmp(key2, val2) == 0);
+    EXPECT(strstr(second.req, "sk-main-secret") == NULL);
+    EXPECT(strstr(first.req, "sk-alt-secret") == NULL);
+    if (messages) {
+        EXPECT(strstr(first.req, "Authorization:") == NULL);
+        EXPECT(strstr(second.req, "Authorization:") == NULL);
+        EXPECT(get_header_value(first.req, "anthropic-version", ver1, sizeof(ver1)) == 0);
+        EXPECT(get_header_value(second.req, "anthropic-version", ver2, sizeof(ver2)) == 0);
+        EXPECT(strcmp(ver1, "2023-06-01") == 0 && strcmp(ver1, ver2) == 0);
+    } else {
+        EXPECT(strstr(first.req, "x-api-key:") == NULL);
+        EXPECT(strstr(second.req, "x-api-key:") == NULL);
+    }
+
+    size_t l1 = strcspn(first.req, "\r\n"), l2 = strcspn(second.req, "\r\n");
+    EXPECT(l1 > 5 && l1 == l2 && l1 < 128);
+    if (l1 > 5 && l1 == l2 && l1 < 128)
+        EXPECT(strncmp(first.req, second.req, l1) == 0);
+    const char *prefix = messages ? "POST /messages " : "POST /chat/completions ";
+    EXPECT(strncmp(first.req, prefix, strlen(prefix)) == 0);
+    EXPECT(strncmp(second.req, prefix, strlen(prefix)) == 0);
+
+    const char *b1 = strstr(first.req, "\r\n\r\n"), *b2 = strstr(second.req, "\r\n\r\n");
+    EXPECT(b1 != NULL && b2 != NULL);
+    if (b1 && b2) {
+        EXPECT(strlen(b1 + 4) > 0 && strcmp(b1 + 4, b2 + 4) == 0);
+        EXPECT(strstr(b1 + 4, "model-id") != NULL);
+    }
+    EXPECT(get_header_value(first.req, "x-team", team1, sizeof(team1)) == 0);
+    EXPECT(get_header_value(second.req, "x-team", team2, sizeof(team2)) == 0);
+    EXPECT(strcmp(team1, "blue") == 0 && strcmp(team1, team2) == 0);
+
+    EXPECT(unauth.served == 1 && unauth.n_errors == 1);
+    EXPECT(strstr(unauth.log_message, "sk-main-secret") == NULL);
+    EXPECT(strstr(unauth.log_message, "sk-alt-secret") == NULL);
+}
+
+static int get_header_value(const char *req, const char *name, char *out, size_t out_size)
+{
+    size_t name_len = strlen(name);
+    const char *p = strstr(req, "\r\n");
+    if (!p)
+        return -1;
+    p += 2;
+    while (*p && strncmp(p, "\r\n", 2) != 0) {
+        const char *eol = strstr(p, "\r\n");
+        if (!eol)
+            return -1;
+        if (strncasecmp(p, name, name_len) == 0 && p[name_len] == ':') {
+            const char *val = p + name_len + 1;
+            while (*val == ' ' || *val == '\t')
+                val++;
+            size_t len = (size_t)(eol - val);
+            if (len >= out_size)
+                return -1;
+            memcpy(out, val, len);
+            out[len] = '\0';
+            return 0;
+        }
+        p = eol + 2;
+    }
+    return -1;
+}
+/* T-KP-03: loopback wire check — Anthropic x-api-key vs Bearer Authorization across key pin. */
+static void test_key_pool_wire_switch_loopback(void)
+{
+    setenv("K_MAIN", "sk-main-secret", 1);
+    setenv("K_ALT", "sk-alt-secret", 1);
+    unsetenv("HAX_ACCOUNTS_STRATEGY");
+    EXPECT(config_load(
+               "{\"providers\": {"
+               "\"kpa\": {\"api_key_pool_env\": \"K_MAIN,K_ALT\", \"version\": \"2023-06-01\", "
+               "\"extra_headers\": {\"x-team\": \"blue\"}}, "
+               "\"kpb\": {\"api_key_pool_env\": \"K_MAIN,K_ALT\", "
+               "\"extra_headers\": {\"x-team\": \"blue\"}}}}") == 0);
+    check_key_pool_wire_dialect("kpa", "anthropic-messages", 1);
+    check_key_pool_wire_dialect("kpb", "openai-completions", 0);
+    EXPECT(config_load(NULL) == 0);
+    unsetenv("K_MAIN");
+    unsetenv("K_ALT");
+}
+
+/* F6: HTTP 401 on a key pool WITH configured env keys surfaces standard HTTP 401 API error text,
+ * not the missing-key diagnostic; a pool with NO configured keys fails prepare before HTTP. */
+static void test_key_pool_401_and_missing_diagnostic(void)
+{
+    const char *id = "kpf6";
+    setenv("KPF6_MAIN", "sk-configured-main", 1);
+    setenv("KPF6_ALT", "sk-configured-alt", 1);
+    EXPECT(config_load(
+               "{\"providers\":{\"kpf6\":{\"api_key_pool_env\":\"KPF6_MAIN,KPF6_ALT\"}}}") == 0);
+
+    const char *resp401 =
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 48\r\nConnection: close\r\n\r\n"
+        "{\"error\":{\"message\":\"Invalid API key provided\"}}";
+    struct wire_capture cap;
+    wire_pool_stream_once(id, "openai-completions", NULL, resp401, &cap);
+    EXPECT(cap.served == 1);
+    EXPECT(cap.n_errors == 1);
+    EXPECT(strstr(cap.log_message, "HTTP 401") != NULL);
+    EXPECT(strstr(cap.log_message, "Invalid API key provided") != NULL);
+    EXPECT(strstr(cap.log_message, "not set") == NULL);
+    EXPECT(strstr(cap.log_message, "no API key available") == NULL);
+
+    /* Missing keys: prepare fails with the pool diagnostic and makes zero HTTP requests. */
+    unsetenv("KPF6_MAIN");
+    unsetenv("KPF6_ALT");
+    struct loopback server = {.n_requests = 1};
+    int port = loopback_start(&server);
+    EXPECT(port > 0);
+    if (port > 0) {
+        char base_url[64];
+        snprintf(base_url, sizeof(base_url), "http://127.0.0.1:%d", port);
+        struct provider_def def = {.id = id, .api = "openai-completions", .base_url = base_url};
+        struct provider *p = http_provider_new(&def);
+        EXPECT(p != NULL);
+        if (p) {
+            struct item items[] = {{.kind = ITEM_USER_MESSAGE, .text = "hello"}};
+            struct context context = {
+                .items = items, .n_items = 1, .image_input = 1, .session_id = "conv-a"};
+            struct error_log log = {0};
+            int rc = p->stream(p, &context, "model-id", log_error, &log, NULL, NULL);
+            EXPECT(rc != 0);
+            EXPECT(log.n_errors == 1);
+            EXPECT(strstr(log.message, "no API key available for account pool") != NULL);
+            p->destroy(p);
+        }
+        EXPECT(atomic_load(&server.served) == 0);
+        /* Wake the server thread's poll so loopback_stop joins immediately. */
+        int wake = socket(AF_INET, SOCK_STREAM, 0);
+        if (wake >= 0) {
+            struct sockaddr_in addr = {.sin_family = AF_INET,
+                                       .sin_port = htons((unsigned short)port)};
+            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+            int wake_rc = connect(wake, (struct sockaddr *)&addr, sizeof(addr));
+            (void)wake_rc;
+            close(wake);
+        }
+        loopback_stop(&server);
+    }
+    EXPECT(config_load(NULL) == 0);
+    unsetenv("KPF6_MAIN");
+    unsetenv("KPF6_ALT");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -1282,6 +1849,15 @@ int main(void)
     test_messages_defaults_follow_def();
     test_auth_source_stream();
     test_auth_source_logged_out();
+    test_key_pool_basic();
+    test_key_pool_availability_reason();
+    test_key_pool_pin_preferred();
+    test_key_pool_failover_strategy();
+    test_key_pool_skip_unset();
+    test_key_pool_failover_429_marker();
+    test_two_route_isolation();
+    test_key_pool_wire_switch_loopback();
+    test_key_pool_401_and_missing_diagnostic();
     test_def_extra_body_and_defaults();
     test_def_extra_headers_follow_conversation();
     test_system_message_follows_def();

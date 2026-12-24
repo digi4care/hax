@@ -30,6 +30,8 @@ static const struct provider_field PROVIDER_FIELDS[] = {
     {.leaf = "port",                .classes = PROVIDER_FIELD_PORT_TEMPLATED},
     {.leaf = "api_key",             .classes = PROVIDER_FIELD_KEYED, .secret = 1},
     {.leaf = "api_key_env",         .classes = PROVIDER_FIELD_UNPINNED},
+    {.leaf = "api_key_pool_env", .classes = PROVIDER_FIELD_KEYED | PROVIDER_FIELD_UNPINNED},
+    {.leaf = "accounts", .classes = FIELD_ANY},
     {.leaf = "display_name",        .classes = FIELD_ANY},
     {.leaf = "catalog_id",          .classes = FIELD_ANY},
     {.leaf = "sort_models",         .classes = FIELD_ANY},

@@ -455,6 +455,8 @@ static void loop_run_active(const struct agent_loop_params *params,
 void agent_loop_run(const struct agent_loop_params *params, struct agent_loop_result *result)
 {
     keepawake_acquire();
+    if (!params->continued)
+        provider_begin_user_turn(params->provider);
     loop_run_active(params, result);
     keepawake_release();
 }

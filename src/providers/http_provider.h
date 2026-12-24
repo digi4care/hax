@@ -5,6 +5,7 @@
 #include <jansson.h>
 
 #include "provider.h"
+#include "transport/http.h"
 
 struct provider_def; /* providers/registry.h */
 
@@ -34,9 +35,32 @@ struct http_auth_ops {
      * return non-zero to retry with rebuilt headers. `retried` is the caller's per-operation
      * guard; the op must set it. */
     int (*recover)(void *auth, int *retried, http_tick_cb tick, void *tick_user);
+    /* Optional credential-quota failover after a failed request: switch to another pool
+     * credential ONLY when `evidence` shows credential-specific quota exhaustion (classified
+     * by the source); same-account 401/403 token renewal belongs to `recover` only. Returns
+     * non-zero to resend immediately with rebuilt headers. A NULL op or return 0 leaves retry
+     * handling to the transport policy. */
+    int (*failover)(void *auth, const struct http_quota_evidence *evidence, http_tick_cb tick,
+                    void *tick_user);
     /* Owned user-facing message for a terminal unauthorized failure, logged out or rejected.
      * May record state so the next operation re-evaluates credentials. */
     char *(*unauthorized_message)(void *auth);
+    /* Optional credential-pool hooks. The pinned account id (borrowed, NULL when the source
+     * tracks no account); an explicit switch to a stored account, 0 on adoption and -1 when the
+     * account is unknown or disabled — never an implicit fallback; and draining a transient
+     * user-facing notice such as a mid-request account switch (owned, NULL when none). */
+    const char *(*account_id)(const void *auth);
+    int (*pin_account)(void *auth, const char *account_id);
+    char *(*take_notice)(void *auth);
+    /* Non-zero while an explicit hard pin is active (failover blocked). */
+    int (*is_hard_pinned)(const void *auth);
+    /* Non-hard resume binding (NULL defaults to PROVIDER_PREFERRED_OK). */
+    enum provider_preferred_result (*set_preferred)(void *auth, const char *account_id);
+    /* Once per top-level user turn, never on subrequests. */
+    void (*begin_user_turn)(void *auth);
+    /* Optional owned terminal error override for non-401 failures (e.g. exhausted pool
+     * summary); return NULL to fall back to the generic formatted error. */
+    char *(*error_message)(void *auth, long http_status, const char *error_body);
     void (*destroy)(void *auth);
 };
 

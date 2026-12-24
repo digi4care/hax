@@ -30,6 +30,7 @@
 #include "slash.h"
 #include "transcript.h"
 #include "xalloc.h"
+#include "providers/registry.h"
 #include "render/disp.h"
 #include "render/footer.h"
 #include "render/markdown.h"
@@ -376,7 +377,8 @@ void agent_apply_settings(struct agent_state *state, struct provider *provider,
 
     /* Metadata is staged until the next append, so unused selections stay out of the log. */
     session_log_set_meta(state->session_log, agent_provider_log_name(provider), session->model,
-                         session->model_label, session->effort, config_str("preset"));
+                         session->model_label, session->effort, config_str("preset"),
+                         provider_account_id(provider));
 
     if (announce == APPLY_SILENT)
         return;
@@ -571,6 +573,29 @@ void agent_resume_session(struct agent_state *state, const char *path)
         return;
     }
 
+    /* Verify the saved preferred binding on an isolated temporary provider before closing the
+     * prior log, finalizing tasks or adopting history. An unavailable account aborts resume
+     * without touching state->provider's auth session, log or history. */
+    if (loaded.meta.account && *loaded.meta.account) {
+        const char *target_id =
+            (loaded.meta.provider && strcmp(loaded.meta.provider, "none") != 0)
+                ? provider_canonical_id(loaded.meta.provider)
+                : (state->provider ? provider_stable_id(state->provider) : NULL);
+        const struct provider_def *def = target_id ? provider_find(target_id) : NULL;
+        struct provider *temp_provider = def ? provider_construct_unwarmed(def) : NULL;
+        enum provider_preferred_result preferred =
+            temp_provider ? provider_set_preferred_account(temp_provider, loaded.meta.account)
+                          : PROVIDER_PREFERRED_OK;
+        if (temp_provider)
+            temp_provider->destroy(temp_provider);
+        if (preferred == PROVIDER_PREFERRED_UNAVAILABLE) {
+            ui_error(AGENT_RESUME_UNAVAILABLE_ERROR_FMT, loaded.meta.account);
+            session_loaded_free(&loaded);
+            disp_sync_external_line(&state->render->disp);
+            return;
+        }
+    }
+
     /* Resolve tasks into the conversation being left while its logs still record it. */
     finalize_tasks(state);
 
@@ -588,10 +613,27 @@ void agent_resume_session(struct agent_state *state, const char *path)
     transcript_log_reset(state->transcript, session->system_prompt, session->tools,
                          session->n_tools);
     struct agent_resumed resumed;
-    agent_session_prepare_resumed(session, state->provider, path, &loaded.meta, state->transcript,
-                                  &resumed);
+    int prepared = agent_session_prepare_resumed(session, state->provider, path, &loaded.meta,
+                                                 state->transcript, &resumed);
+    if (prepared != 0) {
+        /* Unreachable after a clean preflight unless the store or binding changed in between. */
+        clear_resume_state(state);
+        ui_error(AGENT_RESUME_UNAVAILABLE_ERROR_FMT,
+                 loaded.meta.account ? loaded.meta.account : "");
+        ui_note("the conversation was replaced in memory, but session recording is off — retry "
+                "/resume once the account is reachable");
+        session_loaded_free(&loaded);
+        disp_sync_external_line(&state->render->disp);
+        return;
+    }
     session_loaded_free(&loaded);
     apply_resumed(state, &resumed);
+    char *notice;
+    while ((notice = provider_take_notice(state->provider)) != NULL) {
+        ui_note("%s", notice);
+        free(notice);
+    }
+    disp_sync_external_line(&state->render->disp);
     replay_user_turn(state->render, session, "resumed", state->provider);
 }
 
@@ -678,6 +720,7 @@ void agent_fork(struct agent_state *state, size_t turn_index)
         .model_label = session->model_label,
         .effort = session->effort,
         .preset = config_str("preset"),
+        .account = provider_account_id(state->provider),
     };
     char *new_path = NULL;
     if (session_fork_file(source_path, session->items, cut_index, &selection, &new_path) != 0) {
@@ -688,7 +731,7 @@ void agent_fork(struct agent_state *state, size_t turn_index)
     /* Open the new logger before closing the old one so failure is atomic. */
     struct session_log *new_session_log =
         session_log_resume(new_path, selection.provider, selection.model, selection.effort,
-                           selection.preset, cut_index);
+                           selection.preset, selection.account, cut_index);
     if (!new_session_log) {
         unlink(new_path);
         free(new_path);
@@ -697,7 +740,8 @@ void agent_fork(struct agent_state *state, size_t turn_index)
         return;
     }
     session_log_set_meta(new_session_log, agent_provider_log_name(state->provider), session->model,
-                         session->model_label, session->effort, config_str("preset"));
+                         session->model_label, session->effort, config_str("preset"),
+                         provider_account_id(state->provider));
     free(new_path);
     session_log_close(state->session_log);
     state->session_log = new_session_log;
@@ -1040,6 +1084,24 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options)
         agent_session_adopt(&session, &loaded);
     }
 
+    /* Bind and verify resume before banner/render setup so an unavailable preferred account
+     * fails startup cleanly rather than mixing adopted history into a fresh session log. */
+    struct transcript_log *transcript =
+        transcript_log_open(session.system_prompt, session.tools, session.n_tools);
+    struct agent_resumed resumed = {0};
+    if (options->resume_path) {
+        if (agent_session_prepare_resumed(&session, current_provider, options->resume_path,
+                                          &loaded.meta, transcript, &resumed) != 0) {
+            hax_err(AGENT_RESUME_UNAVAILABLE_ERROR_FMT,
+                    loaded.meta.account ? loaded.meta.account : "");
+            session_loaded_free(&loaded);
+            transcript_log_close(transcript);
+            agent_session_free(&session);
+            return 1;
+        }
+        session_loaded_free(&loaded);
+    }
+
     putchar('\n');
     banner_print(current_provider, &session);
     /* The embedded disp outlives its Markdown callback; spinner and Markdown handles are owned
@@ -1052,9 +1114,6 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options)
     render.md = md_stdout_formatted()
                     ? md_new(md_emit_to_disp, &render.disp, md_cols(), term_width())
                     : NULL;
-    /* Transcript logging is optional; its API is NULL-safe. */
-    struct transcript_log *transcript =
-        transcript_log_open(session.system_prompt, session.tools, session.n_tools);
     /* Slash handlers borrow this frame. Keep the session log on state because /resume can replace
      * and close it mid-run. */
     static const struct agent_ops ops = {
@@ -1072,16 +1131,18 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options)
                                 .transcript = transcript,
                                 .render = &render};
     if (options->resume_path) {
-        struct agent_resumed resumed;
-        agent_session_prepare_resumed(&session, current_provider, options->resume_path,
-                                      &loaded.meta, transcript, &resumed);
-        session_loaded_free(&loaded);
         apply_resumed(&state, &resumed);
+        char *notice;
+        while ((notice = provider_take_notice(current_provider)) != NULL) {
+            ui_note("%s", notice);
+            free(notice);
+        }
+        disp_sync_external_line(&render.disp);
         replay_user_turn(&render, &session, "resumed", current_provider);
     } else if (recording_enabled) {
-        state.session_log =
-            session_log_open(agent_provider_log_name(current_provider), session.model,
-                             session.model_label, session.effort, config_str("preset"));
+        state.session_log = session_log_open(
+            agent_provider_log_name(current_provider), session.model, session.model_label,
+            session.effort, config_str("preset"), provider_account_id(current_provider));
     }
     struct input *input = input_new();
     /* Prompt recall is scoped like sessions and remains readable when recording is disabled. */
@@ -1272,6 +1333,21 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options)
 
         if (state.resume_reason == AGENT_RESUME_INTERRUPTED)
             render_interrupt_marker(&render);
+
+        /* A mid-request account rotation sets a one-shot notice on the provider; surface it
+         * once, before the stats line. */
+        char *account_notice;
+        int announced = 0;
+        while ((account_notice = provider_take_notice(current_provider)) != NULL) {
+            if (!announced) {
+                disp_block_separator(&render.disp);
+                announced = 1;
+            }
+            ui_note("%s", account_notice);
+            free(account_notice);
+        }
+        if (announced)
+            disp_sync_external_line(&render.disp);
 
         /* Time worked counts errored/interrupted turns too — the wall time
          * was spent either way, and /session's total should reflect it. */

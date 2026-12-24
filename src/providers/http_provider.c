@@ -3,6 +3,7 @@
 
 #include <fnmatch.h>
 #include <jansson.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -14,10 +15,12 @@
 #include "item.h"
 #include "model_meta.h"
 #include "provider.h"
+#include "trace.h"
 #include "xalloc.h"
 #include "providers/anthropic_body.h"
 #include "providers/anthropic_models.h"
 #include "providers/chat_body.h"
+#include "providers/codex_accounts.h"
 #include "providers/openai_models.h"
 #include "providers/provider_config.h"
 #include "providers/registry.h"
@@ -332,18 +335,357 @@ static long request_output_cap(const struct wire *wire, const json_t *extra_body
 static int stream_auth_recover(void *ctx, long http_status, http_tick_cb tick, void *tick_user)
 {
     struct http_stream *stream = ctx;
-    return http_status == 401 &&
+    /* 401/403 are authentication failures: the source renews the current credential once
+     * (bounded by the per-operation retried guard) and never rotates across an account
+     * boundary. Only codex implements recover today. */
+    return (http_status == 401 || http_status == 403) && stream->provider->auth.ops->recover &&
            stream->provider->auth.ops->recover(stream->provider->auth.state, &stream->auth_retried,
                                                tick, tick_user);
 }
 
 static char *stream_auth_error_message(void *ctx, long http_status, const char *error_body)
 {
-    (void)error_body;
     struct http_stream *stream = ctx;
-    if (http_status != 401)
+    const struct http_auth_ops *ops = stream->provider->auth.ops;
+    if (ops->error_message) {
+        char *message = ops->error_message(stream->provider->auth.state, http_status, error_body);
+        if (message)
+            return message;
+    }
+    if (http_status != 401 || !ops->unauthorized_message)
         return NULL;
-    return stream->provider->auth.ops->unauthorized_message(stream->provider->auth.state);
+    return ops->unauthorized_message(stream->provider->auth.state);
+}
+
+/* Eligible credential-quota evidence hands the credential source one chance to rotate before
+ * the retry policy spends another attempt on the same credential. A switch (non-zero) resends
+ * immediately with rebuilt headers and does not consume an attempt. */
+static int stream_auth_failover(void *ctx, const struct http_quota_evidence *evidence,
+                                http_tick_cb tick, void *tick_user)
+{
+    struct http_stream *stream = ctx;
+    return stream->provider->auth.ops->failover(stream->provider->auth.state, evidence, tick,
+                                                tick_user);
+}
+
+/* Credential-pool providers (a source with account hooks) expose the pinned account, an
+ * explicit switch to a stored account, and their transient notices through the provider
+ * vtable; keyed providers leave every hook NULL. */
+static const char *http_provider_account_id(const struct provider *provider)
+{
+    const struct http_auth_source *auth = http_provider_auth(provider);
+    return auth->ops && auth->ops->account_id ? auth->ops->account_id(auth->state) : NULL;
+}
+
+static int http_provider_pin_account(struct provider *provider, const char *account_id)
+{
+    const struct http_auth_source *auth = http_provider_auth(provider);
+    return auth->ops && auth->ops->pin_account ? auth->ops->pin_account(auth->state, account_id)
+                                               : -1;
+}
+
+static char *http_provider_take_notice(struct provider *provider)
+{
+    const struct http_auth_source *auth = http_provider_auth(provider);
+    return auth->ops && auth->ops->take_notice ? auth->ops->take_notice(auth->state) : NULL;
+}
+
+static int http_provider_is_hard_pinned(const struct provider *provider)
+{
+    const struct http_auth_source *auth = http_provider_auth(provider);
+    return auth->ops && auth->ops->is_hard_pinned ? auth->ops->is_hard_pinned(auth->state) : 0;
+}
+
+static enum provider_preferred_result http_provider_set_preferred_account(struct provider *provider,
+                                                                          const char *account_id)
+{
+    const struct http_auth_source *auth = http_provider_auth(provider);
+    return auth->ops && auth->ops->set_preferred ? auth->ops->set_preferred(auth->state, account_id)
+                                                 : PROVIDER_PREFERRED_OK;
+}
+
+static void http_provider_begin_user_turn(struct provider *provider)
+{
+    const struct http_auth_source *auth = http_provider_auth(provider);
+    if (auth->ops && auth->ops->begin_user_turn)
+        auth->ops->begin_user_turn(auth->state);
+}
+
+/* Static API-key pool (providers.<id>.api_key_pool_env): pool keys are environment variable
+ * NAMES, never secret values. Selection moves only via pin/preferred or per-user-turn
+ * round-robin — never via quota failover or token recovery. */
+struct key_pool {
+    char **env_names;
+    size_t count;
+    size_t current;      /* selected index into env_names, or SIZE_MAX */
+    size_t rr_cursor;    /* next index begin_user_turn rotates to */
+    int rr_started;      /* first turn serves the initial selection without advancing */
+    char *pin_env;       /* owned hard-pinned env var name, or NULL */
+    char *preferred_env; /* owned preferred env var name, or NULL */
+    enum codex_rotation_strategy strategy;
+    int messages_scheme;
+    const char *version; /* borrowed provider->version, for anthropic-version */
+};
+
+static const char *key_pool_env_value(const struct key_pool *pool, size_t i)
+{
+    const char *value = getenv(pool->env_names[i]);
+    return value && *value ? value : NULL;
+}
+
+static size_t key_pool_index_of(const struct key_pool *pool, const char *env_name)
+{
+    if (!env_name)
+        return SIZE_MAX;
+    for (size_t i = 0; i < pool->count; i++)
+        if (strcmp(pool->env_names[i], env_name) == 0)
+            return i;
+    return SIZE_MAX;
+}
+
+static size_t key_pool_initial_index(const struct key_pool *pool)
+{
+    size_t idx = key_pool_index_of(pool, pool->pin_env ? pool->pin_env : pool->preferred_env);
+    if (idx != SIZE_MAX && (pool->pin_env || key_pool_env_value(pool, idx)))
+        return idx;
+    for (size_t i = 0; i < pool->count; i++)
+        if (key_pool_env_value(pool, i))
+            return i;
+    return SIZE_MAX;
+}
+
+static char *key_pool_missing_reason(const struct key_pool *pool)
+{
+    char *list = xstrdup("");
+    for (size_t i = 0; i < pool->count; i++) {
+        char *next =
+            list[0] ? xasprintf("%s, %s", list, pool->env_names[i]) : xstrdup(pool->env_names[i]);
+        free(list);
+        list = next;
+    }
+    char *reason = xasprintf("%s not set", list);
+    free(list);
+    return reason;
+}
+
+static int key_pool_prepare(void *auth, int allow_refresh, http_tick_cb tick, void *tick_user)
+{
+    (void)allow_refresh;
+    (void)tick;
+    (void)tick_user;
+    struct key_pool *pool = auth;
+    if (pool->pin_env)
+        pool->current = key_pool_index_of(pool, pool->pin_env);
+    else if (pool->current == SIZE_MAX || !key_pool_env_value(pool, pool->current))
+        pool->current = key_pool_initial_index(pool);
+    return pool->current != SIZE_MAX && key_pool_env_value(pool, pool->current) ? 0 : -1;
+}
+
+static char **key_pool_headers(const void *auth, const char *session_id, int streaming)
+{
+    (void)session_id;
+    (void)streaming;
+    struct key_pool *pool = (struct key_pool *)auth;
+    size_t idx = pool->pin_env ? key_pool_index_of(pool, pool->pin_env) : pool->current;
+    if (idx == SIZE_MAX || (!pool->pin_env && !key_pool_env_value(pool, idx)))
+        idx = key_pool_initial_index(pool);
+    const char *key = idx != SIZE_MAX ? key_pool_env_value(pool, idx) : NULL;
+    char *auth_header = NULL;
+    char *version_header = NULL;
+    if (key) {
+        trace_register_secret(key);
+        auth_header = pool->messages_scheme ? xasprintf("x-api-key: %s", key)
+                                            : xasprintf("Authorization: Bearer %s", key);
+        if (pool->messages_scheme && pool->version)
+            version_header = xasprintf("anthropic-version: %s", pool->version);
+    }
+    const char *items[3] = {auth_header, version_header, NULL};
+    char **headers = string_array_concat(items, NULL);
+    free(auth_header);
+    free(version_header);
+    return headers;
+}
+
+static int key_pool_recover(void *auth, int *retried, http_tick_cb tick, void *tick_user)
+{
+    (void)auth;
+    (void)retried;
+    (void)tick;
+    (void)tick_user;
+    return 0;
+}
+
+static int key_pool_failover(void *auth, const struct http_quota_evidence *evidence,
+                             http_tick_cb tick, void *tick_user)
+{
+    (void)auth;
+    (void)evidence;
+    (void)tick;
+    (void)tick_user;
+    return 0;
+}
+
+static char *key_pool_unavailable_message(void *auth)
+{
+    struct key_pool *pool = auth;
+    char *reason = key_pool_missing_reason(pool);
+    char *message = xasprintf("no API key available for account pool (%s)", reason);
+    free(reason);
+    return message;
+}
+
+static const char *key_pool_account_id(const void *auth)
+{
+    const struct key_pool *pool = auth;
+    return pool->current < pool->count ? pool->env_names[pool->current] : NULL;
+}
+
+static int key_pool_pin_account(void *auth, const char *account_id)
+{
+    struct key_pool *pool = auth;
+    if (!account_id) {
+        free(pool->pin_env);
+        pool->pin_env = NULL;
+        return 0;
+    }
+    size_t idx = key_pool_index_of(pool, account_id);
+    if (idx == SIZE_MAX)
+        return -1;
+    free(pool->pin_env);
+    pool->pin_env = xstrdup(account_id);
+    pool->current = idx;
+    return 0;
+}
+
+static int key_pool_is_hard_pinned(const void *auth)
+{
+    return ((const struct key_pool *)auth)->pin_env != NULL;
+}
+
+static enum provider_preferred_result key_pool_set_preferred(void *auth, const char *account_id)
+{
+    struct key_pool *pool = auth;
+    if (!account_id) {
+        free(pool->preferred_env);
+        pool->preferred_env = NULL;
+        return PROVIDER_PREFERRED_OK;
+    }
+    size_t idx = key_pool_index_of(pool, account_id);
+    if (idx == SIZE_MAX)
+        return PROVIDER_PREFERRED_MISSING;
+    free(pool->preferred_env);
+    pool->preferred_env = xstrdup(account_id);
+    if (!pool->pin_env && key_pool_env_value(pool, idx))
+        pool->current = idx;
+    return PROVIDER_PREFERRED_OK;
+}
+
+static void key_pool_begin_user_turn(void *auth)
+{
+    struct key_pool *pool = auth;
+    if (pool->strategy != CODEX_ROTATION_ROUND_ROBIN || pool->pin_env || pool->count == 0)
+        return;
+    if (!pool->rr_started) {
+        pool->rr_started = 1;
+        if (pool->current == SIZE_MAX || !key_pool_env_value(pool, pool->current))
+            pool->current = key_pool_initial_index(pool);
+        if (pool->current != SIZE_MAX)
+            pool->rr_cursor = (pool->current + 1) % pool->count;
+        return;
+    }
+    for (size_t step = 0; step < pool->count; step++) {
+        size_t idx = (pool->rr_cursor + step) % pool->count;
+        if (key_pool_env_value(pool, idx)) {
+            pool->current = idx;
+            pool->rr_cursor = (idx + 1) % pool->count;
+            return;
+        }
+    }
+}
+
+static void key_pool_destroy(void *auth)
+{
+    struct key_pool *pool = auth;
+    if (!pool)
+        return;
+    for (size_t i = 0; i < pool->count; i++)
+        free(pool->env_names[i]);
+    free(pool->env_names);
+    free(pool->pin_env);
+    free(pool->preferred_env);
+    free(pool);
+}
+
+static const struct http_auth_ops KEY_POOL_OPS = {
+    .prepare = key_pool_prepare,
+    .headers = key_pool_headers,
+    .recover = key_pool_recover,
+    .failover = key_pool_failover,
+    /* A 401 from the endpoint means the selected key was rejected, not unset: leave
+     * unauthorized_message NULL so 401s use standard format_api_error formatting. */
+    .account_id = key_pool_account_id,
+    .pin_account = key_pool_pin_account,
+    .is_hard_pinned = key_pool_is_hard_pinned,
+    .set_preferred = key_pool_set_preferred,
+    .begin_user_turn = key_pool_begin_user_turn,
+    .destroy = key_pool_destroy,
+};
+
+/* Split a trimmed comma-separated list of environment variable NAMES (values never read).
+ * Returns NULL-terminated owned names via *names_out and count via *count_out. */
+static size_t parse_env_name_list(const char *raw, char ***names_out)
+{
+    *names_out = NULL;
+    if (!raw || !*raw)
+        return 0;
+    char **names = NULL;
+    size_t count = 0;
+    const char *p = raw;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',')
+            p++;
+        const char *start = p;
+        while (*p && *p != ',')
+            p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+            end--;
+        if (end > start) {
+            names = xrealloc(names, (count + 2) * sizeof(*names));
+            char *name = xmalloc((size_t)(end - start) + 1);
+            memcpy(name, start, (size_t)(end - start));
+            name[end - start] = '\0';
+            names[count++] = name;
+            names[count] = NULL;
+        }
+    }
+    *names_out = names;
+    return count;
+}
+
+static struct http_auth_source key_pool_auth_source(const char *prefix, int messages_scheme)
+{
+    struct http_auth_source source = {0};
+    const char *raw = config_scoped_str(prefix, "api_key_pool_env");
+    if (!raw || !*raw)
+        return source;
+
+    char **names = NULL;
+    size_t count = parse_env_name_list(raw, &names);
+    if (count == 0)
+        return source;
+
+    struct key_pool *pool = xcalloc(1, sizeof(*pool));
+    pool->env_names = names;
+    pool->count = count;
+    pool->current = SIZE_MAX;
+    pool->strategy = codex_rotation_strategy_for(prefix);
+    pool->messages_scheme = messages_scheme;
+    pool->current = key_pool_initial_index(pool);
+    pool->rr_cursor = pool->current != SIZE_MAX ? (pool->current + 1) % pool->count : 0;
+    source.ops = &KEY_POOL_OPS;
+    source.state = pool;
+    return source;
 }
 
 /* The wire `model` speaks: the first matching model_apis rule, else the catalog hint on a
@@ -420,7 +762,13 @@ static int http_provider_stream(struct provider *base, const struct context *con
 
     if (provider->auth.ops) {
         if (provider->auth.ops->prepare(provider->auth.state, 1, tick, tick_user) != 0) {
-            char *message = provider->auth.ops->unauthorized_message(provider->auth.state);
+            char *message;
+            if (provider->auth.ops == &KEY_POOL_OPS)
+                message = key_pool_unavailable_message(provider->auth.state);
+            else
+                message = provider->auth.ops->unauthorized_message
+                              ? provider->auth.ops->unauthorized_message(provider->auth.state)
+                              : xstrdup("credentials unavailable");
             struct stream_event error = {
                 .kind = EV_ERROR,
                 .u.error = {.message = message, .http_status = 401},
@@ -489,7 +837,10 @@ static int http_provider_stream(struct provider *base, const struct context *con
         .parser_usage = stream_parser_usage,
     };
     if (provider->auth.ops) {
-        request.recover = stream_auth_recover;
+        if (provider->auth.ops->recover)
+            request.recover = stream_auth_recover;
+        if (provider->auth.ops->failover)
+            request.failover = stream_auth_failover;
         request.error_message = stream_auth_error_message;
     }
     stream.callback = callback;
@@ -763,6 +1114,31 @@ void http_provider_availability(const struct provider_def *def, struct provider_
     }
 
     char *prefix = xasprintf("providers.%s", def->id);
+    if (!def->auth_source) {
+        char **names = NULL;
+        size_t count = parse_env_name_list(config_scoped_str(prefix, "api_key_pool_env"), &names);
+        if (count > 0) {
+            int any_set = 0;
+            for (size_t i = 0; i < count; i++) {
+                const char *value = getenv(names[i]);
+                if (value && *value)
+                    any_set = 1;
+            }
+            if (any_set) {
+                out->available = 1;
+            } else {
+                struct key_pool tmp = {.env_names = names, .count = count};
+                out->available = 0;
+                out->reason = key_pool_missing_reason(&tmp);
+            }
+            for (size_t i = 0; i < count; i++)
+                free(names[i]);
+            free(names);
+            free(prefix);
+            free(base);
+            return;
+        }
+    }
     const char *inline_key = config_scoped_str(prefix, "api_key");
     const char *key_env = def->pinned ? def->api_key_env : config_scoped_str(prefix, "api_key_env");
     if (!def->pinned && (!key_env || !*key_env))
@@ -1014,6 +1390,14 @@ struct provider *http_provider_new(const struct provider_def *def)
     /* Resolved regardless of the default wire: per-model rules can route to Messages. */
     const char *version = config_scoped_str(prefix, "version");
     provider->version = xstrdup(version && *version ? version : MESSAGES_DEFAULT_VERSION);
+    if (!provider->auth.ops && !def->auth_source) {
+        struct http_auth_source pool_auth =
+            key_pool_auth_source(prefix, wire == &WIRE_ANTHROPIC_MESSAGES);
+        if (pool_auth.ops) {
+            ((struct key_pool *)pool_auth.state)->version = provider->version;
+            provider->auth = pool_auth;
+        }
+    }
 
     provider->send_cache_key = config_scoped_bool_or(prefix, "send_cache_key", def->send_cache_key);
     provider->system_message = responses_system_message_parse(
@@ -1091,5 +1475,19 @@ struct provider *http_provider_new(const struct provider_def *def)
         provider->base.model_label = def->model_label;
     provider->base.list_efforts = http_provider_list_efforts;
     provider->base.destroy = http_provider_destroy;
+    if (provider->auth.ops) {
+        if (provider->auth.ops->account_id)
+            provider->base.account_id = http_provider_account_id;
+        if (provider->auth.ops->pin_account)
+            provider->base.pin_account = http_provider_pin_account;
+        if (provider->auth.ops->take_notice)
+            provider->base.take_notice = http_provider_take_notice;
+        if (provider->auth.ops->is_hard_pinned)
+            provider->base.is_hard_pinned = http_provider_is_hard_pinned;
+        if (provider->auth.ops->set_preferred)
+            provider->base.set_preferred_account = http_provider_set_preferred_account;
+        if (provider->auth.ops->begin_user_turn)
+            provider->base.begin_user_turn = http_provider_begin_user_turn;
+    }
     return &provider->base;
 }

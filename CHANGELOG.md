@@ -7,6 +7,30 @@ notes (see [docs/releasing.md](docs/releasing.md)).
 
 ## [Unreleased]
 
+### Added
+
+- Codex can hold several ChatGPT accounts in one pool: `/login` adds another account, `/accounts`
+  manages them (`list`, `add`, `remove`, `pin`, `unpin`), and `/logout` signs out the active
+  account (use `/accounts remove` to remove one from the pool).
+- When a pooled Codex account hits its own plan usage limit, hax switches directly to another
+  usable account in the pool, keeping the same model, endpoint, and provider route, and prints a
+  switch notice on stderr. Ordinary rate-limit 429s, shared workspace credit depletion, 5xx,
+  timeout or stream errors, and 401/403 responses do not trigger quota failover; it only runs
+  when an account pool is configured, matches a known Codex quota marker, and is not pinned.
+- Providers that use API keys can rotate across several keys via `api_key_pool_env`, a
+  comma-separated list of environment variable names in provider config. `/usage` also shows
+  which account label Codex is currently using.
+
+### Changed
+
+- Resuming a saved Codex session prefers its recorded account without hard-pinning it, and falls
+  back with a notice if that account is missing; if it is temporarily unreachable, resume stops
+  so you can retry later. Rotation state (pool cursor and in-memory quota exhaustion) stays in
+  memory per process and never rewrites `auth.json` defaults.
+- `accounts.strategy` (`failover` by default, `round-robin` to opt in, or per provider via
+  `providers.<id>.accounts.strategy`) controls how pools rotate; round-robin advances once per
+  top-level user turn.
+
 ## [0.8.0] - 2026-12-22
 
 ### Added

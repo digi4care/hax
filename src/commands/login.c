@@ -137,9 +137,20 @@ void login_command(struct agent_state *state, const char *argument)
 
 void logout_command(struct agent_state *state, const char *argument)
 {
+    char *provider_name = NULL;
+    char *parse_error = NULL;
+    if (codex_logout_parse_args(argument, &provider_name, &parse_error) != 0) {
+        ui_error("%s", parse_error ? parse_error : "invalid /logout arguments");
+        free(parse_error);
+        free(provider_name);
+        disp_sync_external_line(&state->render->disp);
+        return;
+    }
+
     const struct login_method *method = NULL;
-    if (argument && *argument) {
-        method = resolve_argument(state, argument);
+    if (provider_name) {
+        method = resolve_argument(state, provider_name);
+        free(provider_name);
         if (!method)
             return;
     } else {

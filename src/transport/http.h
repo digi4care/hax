@@ -8,9 +8,18 @@
 
 struct http_response {
     long status;
-    char *error_body;    /* heap-owned; NULL on success or cancellation */
-    long retry_after_ms; /* 0 when Retry-After is absent or invalid */
+    char *error_body;                 /* heap-owned; NULL on success or cancellation */
+    long retry_after_ms;              /* 0 when Retry-After is absent or invalid */
+    char rate_limit_reached_type[64]; /* trimmed x-codex-rate-limit-reached-type; "" when absent */
     int cancelled;
+};
+
+/* Response facts a credential pool classifies to decide credential-scoped quota failover. */
+struct http_quota_evidence {
+    long status;
+    int died_midstream;
+    const char *rate_limit_marker; /* NULL when empty */
+    const char *error_body;        /* borrowed; alive for the failover call */
 };
 
 /* Called during transfer progress and after each received chunk. Returning non-zero aborts. */
