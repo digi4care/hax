@@ -11,6 +11,7 @@
 #include "config.h"
 #include "diag.h"
 #include "xalloc.h"
+#include "providers/account_pool.h"
 #include "providers/codex_auth.h"
 
 static char *slice_dup(const char *s, size_t len)
@@ -57,6 +58,7 @@ static int cred_from_object(const json_t *object, struct codex_account_cred *out
     out->account_id = xstrdup(account_id);
     out->disabled = json_is_true(json_object_get(object, "disabled")) ? 1 : 0;
     out->quota_exhausted = json_is_true(json_object_get(object, "quota_exhausted")) ? 1 : 0;
+    out->needs_relogin = json_is_true(json_object_get(object, "needs_relogin")) ? 1 : 0;
     const char *id_token = json_string_value(json_object_get(object, "id_token"));
     if (id_token && *id_token) {
         out->id_token = xstrdup(id_token);
@@ -113,11 +115,7 @@ int codex_account_pool_from_entry(const json_t *entry, struct codex_account_pool
 
 char *codex_account_pool_key(const char *email, const char *account_id)
 {
-    if (!account_id || !*account_id)
-        return NULL;
-    if (email && *email)
-        return xasprintf("%zu:%s|%s", strlen(email), email, account_id);
-    return xstrdup(account_id);
+    return pool_key_encode(email, account_id);
 }
 
 char *codex_account_cred_pool_key(const struct codex_account_cred *cred)
@@ -139,50 +137,7 @@ char *codex_accounts_object_pool_key(const json_t *account)
 
 int codex_account_pool_key_parse(const char *key, char **email_out, char **account_id_out)
 {
-    if (email_out)
-        *email_out = NULL;
-    if (account_id_out)
-        *account_id_out = NULL;
-    if (!key || !*key)
-        return -1;
-
-    if (!isdigit((unsigned char)key[0])) {
-        if (account_id_out)
-            *account_id_out = xstrdup(key);
-        return 1;
-    }
-
-    const char *colon = key;
-    while (isdigit((unsigned char)*colon))
-        colon++;
-    if (*colon != ':') {
-        if (account_id_out)
-            *account_id_out = xstrdup(key);
-        return 1;
-    }
-
-    size_t ndigits = (size_t)(colon - key);
-    if (ndigits == 0 || (ndigits > 1 && key[0] == '0'))
-        return -1;
-    size_t len = 0;
-    for (size_t i = 0; i < ndigits; i++) {
-        unsigned digit = (unsigned)(key[i] - '0');
-        if (len > (SIZE_MAX - digit) / 10)
-            return -1;
-        len = len * 10 + digit;
-    }
-    if (len == 0)
-        return -1;
-
-    const char *email = colon + 1;
-    if (strlen(email) < len + 1 || email[len] != '|' || !email[len + 1])
-        return -1;
-
-    if (email_out)
-        *email_out = slice_dup(email, len);
-    if (account_id_out)
-        *account_id_out = xstrdup(email + len + 1);
-    return 0;
+    return pool_key_decode(key, email_out, account_id_out);
 }
 
 size_t codex_account_pool_index(const struct codex_account_pool *pool, const char *pool_key)
@@ -202,17 +157,44 @@ size_t codex_account_pool_index(const struct codex_account_pool *pool, const cha
     return SIZE_MAX;
 }
 
+static size_t cred_pool_count_cb(void *ctx)
+{
+    return ((const struct codex_account_pool *)ctx)->count;
+}
+
+static int cred_pool_usable_cb(void *ctx, size_t index)
+{
+    const struct codex_account_pool *pool = ctx;
+    const struct codex_account_cred *cred = &pool->accounts[index];
+    return !cred->disabled && !cred->quota_exhausted && !cred->needs_relogin;
+}
+
+static char *cred_pool_key_cb(void *ctx, size_t index)
+{
+    const struct codex_account_pool *pool = ctx;
+    return codex_account_cred_pool_key(&pool->accounts[index]);
+}
+
+static const char *cred_pool_label_cb(void *ctx, size_t index)
+{
+    const struct codex_account_pool *pool = ctx;
+    return pool->accounts[index].email;
+}
+
+static const char *cred_pool_id_cb(void *ctx, size_t index)
+{
+    const struct codex_account_pool *pool = ctx;
+    return pool->accounts[index].account_id;
+}
+
 size_t codex_account_pool_next(const struct codex_account_pool *pool, size_t from, size_t exclude)
 {
-    if (pool->count < 2 || from >= pool->count)
-        return SIZE_MAX;
-    for (size_t step = 1; step < pool->count; step++) {
-        size_t index = (from + step) % pool->count;
-        if (index != exclude && !pool->accounts[index].disabled &&
-            !pool->accounts[index].quota_exhausted)
-            return index;
-    }
-    return SIZE_MAX;
+    struct pool_hooks hooks = {
+        .ctx = (void *)pool,
+        .count = cred_pool_count_cb,
+        .is_usable = cred_pool_usable_cb,
+    };
+    return pool_next_usable_ex(&hooks, from, exclude);
 }
 
 static enum codex_rotation_strategy strategy_from_value(const char *key, const char *value)
@@ -322,54 +304,44 @@ int codex_accounts_resolve_target(const json_t *entry, const char *target, char 
         return -1;
     }
 
-    size_t *found = xcalloc(pool.count, sizeof(*found));
-    size_t nfound = 0;
-
-    for (size_t i = 0; i < pool.count; i++) {
-        char *key = codex_account_cred_pool_key(&pool.accounts[i]);
-        int match = strcmp(key, target) == 0;
-        free(key);
-        if (match) {
-            found[0] = i;
-            nfound = 1;
-            break;
-        }
-    }
-    if (nfound == 0) {
-        for (size_t i = 0; i < pool.count; i++)
-            if (pool.accounts[i].email && strcmp(pool.accounts[i].email, target) == 0)
-                found[nfound++] = i;
-    }
-    if (nfound == 0) {
-        for (size_t i = 0; i < pool.count; i++)
-            if (strcmp(pool.accounts[i].account_id, target) == 0)
-                found[nfound++] = i;
-    }
+    struct pool_target_source source = {
+        .count = pool.count,
+        .ctx = &pool,
+        .key_of = cred_pool_key_cb,
+        .label_of = cred_pool_label_cb,
+        .id_of = cred_pool_id_cb,
+    };
+    struct pool_target_result res = {0};
+    enum pool_target_status status = pool_target_resolve(&source, target, &res);
 
     int rc = -1;
-    if (nfound == 1) {
+    if (status == POOL_TARGET_OK) {
         if (pool_key_out)
-            *pool_key_out = codex_account_cred_pool_key(&pool.accounts[found[0]]);
+            *pool_key_out = cred_pool_key_cb(&pool, res.index);
         rc = 0;
-    } else if (nfound == 0) {
+    } else if (status == POOL_TARGET_NOT_FOUND) {
         if (error_out)
             *error_out = xasprintf("no codex account '%s' — see /accounts list", target);
     } else {
-        char *list = codex_account_cred_pool_key(&pool.accounts[found[0]]);
-        for (size_t i = 1; i < nfound; i++) {
-            char *key = codex_account_cred_pool_key(&pool.accounts[found[i]]);
-            char *next = xasprintf("%s, %s", list, key);
-            free(key);
-            free(list);
-            list = next;
+        char *list = NULL;
+        for (size_t i = 0; i < res.nmatches; i++) {
+            char *key = cred_pool_key_cb(&pool, res.matches[i]);
+            if (!list) {
+                list = key;
+            } else {
+                char *next = xasprintf("%s, %s", list, key ? key : "");
+                free(key);
+                free(list);
+                list = next;
+            }
         }
         if (error_out)
             *error_out = xasprintf("ambiguous codex account '%s' — use one of these pool keys: %s",
-                                   target, list);
+                                   target, list ? list : "");
         free(list);
     }
 
-    free(found);
+    pool_target_result_free(&res);
     codex_account_pool_free(&pool);
     return rc;
 }
@@ -466,19 +438,63 @@ json_t *codex_accounts_entry_upsert(json_t *entry, const json_t *account)
         }
     }
     if (!existing) {
+        /* An email-less upsert (bare pool_key) onto the unique row carrying that account_id
+         * updates it in place — whether that row is bare- or email-keyed — instead of
+         * appending a duplicate bare-account row. Ambiguous account_ids never merge. */
+        const char *in_id = json_string_value(json_object_get(account, "account_id"));
+        json_t *bare_match = NULL;
+        size_t bare_count = 0;
+        if (in_id && *in_id && strcmp(pool_key, in_id) == 0) {
+            for (size_t i = 0; i < json_array_size(array); i++) {
+                json_t *candidate = json_array_get(array, i);
+                const char *cid = json_string_value(json_object_get(candidate, "account_id"));
+                if (cid && strcmp(cid, in_id) == 0) {
+                    bare_match = candidate;
+                    bare_count++;
+                }
+            }
+        }
+        if (bare_count == 1) {
+            existing = bare_match;
+        } else if (bare_count > 1) {
+            /* Multi-user workspace: two users share account_id but lack an email key on this
+             * upsert — never overwrite an arbitrary user's tokens or active_account_id. */
+            free(pool_key);
+            json_decref(result);
+            return NULL;
+        }
+    }
+    if (!existing) {
         existing = json_object();
         json_array_append_new(array, existing);
     }
 
-    static const char *const FIELDS[] = {"account_id", "access_token", "refresh_token", "id_token"};
+    static const char *const FIELDS[] = {"account_id", "access_token", "refresh_token", "email"};
     for (size_t i = 0; i < sizeof(FIELDS) / sizeof(FIELDS[0]); i++) {
         const char *value = json_string_value(json_object_get(account, FIELDS[i]));
         if (value && *value)
             json_object_set_new(existing, FIELDS[i], json_string(value));
-        else
-            json_object_del(existing, FIELDS[i]);
     }
-    json_object_set_new(result, "active_account_id", json_string(pool_key));
+    /* Pool identity derives from the email claim inside id_token: never replace an
+     * email-bearing id_token with an email-less one (that would re-key the row to bare
+     * account_id), and never swap one user's email identity onto another's row. */
+    const char *in_id_token = json_string_value(json_object_get(account, "id_token"));
+    if (in_id_token && *in_id_token) {
+        const char *cur_id_token = json_string_value(json_object_get(existing, "id_token"));
+        char *cur_email = cur_id_token ? codex_jwt_email(cur_id_token) : NULL;
+        char *in_email = codex_jwt_email(in_id_token);
+        if (in_email && (!cur_email || strcmp(cur_email, in_email) == 0))
+            json_object_set_new(existing, "id_token", json_string(in_id_token));
+        free(cur_email);
+        free(in_email);
+    }
+    /* A fresh login (or token upsert) restores a previously rejected account. */
+    json_object_del(existing, "needs_relogin");
+    char *final_key = codex_accounts_object_pool_key(existing);
+    if (!final_key)
+        final_key = xstrdup(pool_key);
+    json_object_set_new(result, "active_account_id", json_string(final_key));
+    free(final_key);
     free(pool_key);
     return result;
 }

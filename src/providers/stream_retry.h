@@ -46,9 +46,17 @@ struct stream_retry {
      * already exhausted in this pass. */
     int (*failover)(void *ctx, const struct http_quota_evidence *evidence, http_tick_cb tick,
                     void *tick_user);
+    /* Failover pass budget hint (typically pool credential count). The per-request failover
+     * ceiling is max(64, max_failovers); 0 keeps the non-pool default ceiling of 64 so a
+     * non-pool or misbehaving source still cannot loop without bound. */
+    unsigned max_failovers;
     /* Optional. Return an allocated terminal-error message, or NULL to fall back to
      * format_api_error. */
     char *(*error_message)(void *ctx, long http_status, const char *error_body);
+    /* Optional custom response header name captured into evidence.rate_limit_marker for
+     * credential-pool quota classification; NULL or x-codex-rate-limit-reached-type uses the
+     * default marker header. */
+    const char *quota_marker_header;
 };
 
 /* Returns the last attempt's http_sse_post result. Emits nothing after cancellation. */

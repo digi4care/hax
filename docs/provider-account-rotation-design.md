@@ -1,7 +1,19 @@
 # Provider-account rotation within one route
 
-Status: normative design specification for Beads `hax-hlj` (`.2` implementation and `.3` offline
-verification). Companion test oracle: `docs/provider-account-rotation-tests.md`.
+Status: `hax-hlj.1`–`.3` are closed and their v1 Codex baseline is implemented on
+`feature/provider-account-rotation` (commit `c592f6a`). Live validation in `hax-hlj.4` is paused:
+joint testing exposed `hax-hlj.8` (silent pool-account deletion on refresh rejection and stale-pin
+`not logged in`) and `hax-hlj.9` (`/accounts add` hardcoded to Codex login, zero `add` e2e tests).
+User directives of 2026-12-24 widen the architecture: pools must be pluggable for ALL vendors
+(built-in `DEFS[]` and custom `providers.<id>`), hold an uncapped number of accounts in code with
+N logged in = N visible and usable, and be guarded by hardened lifecycle tests. Those follow-ups
+are Beads `hax-hlj.10` (pluggable multi-vendor pools and non-destructive retention) and
+`hax-hlj.11` (test hardening and strict live protocol); both block `hax-hlj.4`.
+Companion test oracle: `docs/provider-account-rotation-tests.md`.
+
+Sections below describe the implemented v1 Codex/static-key baseline unless explicitly marked as
+the target contract of `.8`/`.9` (blocking bug fixes) or `.10` (pluggable multi-vendor extension,
+which supersedes the v1 Codex-only and "key pools never fail over" restrictions once `.10` lands).
 
 ## Goal and non-goals
 
@@ -95,6 +107,69 @@ key. Static-key pool key is the env var name. Display label is `<email> (<accoun
 is known and `<account_id>` otherwise (for static-key pool entries label/key is env var name); UI
 displays labels while bindings and pins compare canonical pool keys.
 
+## Non-destructive pool lifecycle and uncapped cardinality (`hax-hlj.8`, target `.10`)
+
+Blocking invariants for every stored pool, independent of vendor:
+
+- Pool cardinality is uncapped in HAX code (dynamic JSON array / `size_t` counts). Logging in or
+  adding N distinct accounts yields exactly N entries in `cred_store` `accounts[]` AND exactly N
+  rows in `/accounts list`. Only an explicit user `/accounts remove <account>` or active-only
+  `/logout` may reduce pool count (by exactly the named/removed entries).
+- Token refresh or `recover` failure NEVER silently removes an account and NEVER returns
+  `CRED_STORE_REMOVE` on a multi-account store entry from a refresh path (closing the `next == NULL`
+  whole-entry deletion hazard in `refresh_transaction`).
+- Inside the `cred_store_update` lock, a token refresh POST always spends the locked entry's
+  `refresh_token` (`entry_refresh`), never a stale in-memory session refresh token when disk already
+  rotated. A refresh success updates ONLY that pool account inside a deep copy of the entry; every
+  sibling account object stays byte-identical.
+- A definitively rejected refresh (`invalid_grant`, `refresh_token_reused`,
+  `refresh_token_invalidated` on 4xx, never on 5xx/HTML WAF/timeout) marks ONLY that account
+  `needs_relogin` (preserved in store and `/accounts list` with an explicit marker). It emits a
+  visible notice naming `<label>` and how to re-login (`/accounts add`) or remove
+  (`/accounts remove <account>`). Network, 5xx, timeout, or WAF errors leave the entry enabled and
+  unchanged.
+- If the failed account is NOT hard-pinned and other enabled pool accounts exist, HAX falls back
+  with a normal switch notice. If it IS hard-pinned (or no other enabled account exists), requests
+  fail with an explicit per-account `needs_relogin` error naming `<label>` — NEVER a blanket
+  `codex is not logged in — run /login` while other pool members are healthy. Only explicit user
+  removal clears a binding to that account, cleanly clearing a runtime pin aimed at it.
+
+## Pluggable multi-vendor pool architecture (`hax-hlj.10`, target)
+
+C-idiomatic plug points: plain structs of function pointers plus declarative config data — one
+generic pool engine, vendor/route adapters around it, no vendor-name branches in pool policy.
+
+1. **Route-scoped pools and storage**: pools belong to the exact resolved route ID (`def->id`).
+   A custom `providers.foo` block has pool key `"foo"` in `cred_store` — never `"openai"`, never
+   `"codex"`, and never shared with another custom route even if `base_url`, `api`, or
+   `api_key_env` match. OAuth/bearer header injection (`Authorization: Bearer <token>` plus
+   `chatgpt-account-id` = raw workspace `account_id` on Codex) vs API-key header injection
+   (`x-api-key` on Messages wire with `anthropic-version` preserved, `Authorization: Bearer`
+   otherwise) is an adapter callback; model, endpoint, dialect, and body stay untouched.
+2. **Generic pool engine + adapter vtable**: pool membership, canonical key encode/decode,
+   target resolution (`pool key` -> unique label/email -> unique raw id with ambiguity error),
+   pin vs preferred (`D3`/`D4`), RR cursor on `begin_user_turn`, bounded `quota_exhausted`
+   failover pass with one summary, and notices live once in a route-agnostic pool module (not
+   `codex_auth`). It drives an `http_auth_source` (`http_auth_ops` vtable) and a vendor adapter
+   (`struct pool_vendor_ops`): `login_add`, `remove_revoke` (with explicit capability flags
+   distinguishing env-only pools), `key_of`/`label_of`, credential header/field extraction, and
+   pure `classify_quota(const struct http_quota_evidence *)`.
+3. **Built-in routes**: shipped `struct provider_def` entries reference a `pool_vendor` adapter
+   pointer (NULL = no pool adapter -> generic single-key behavior unchanged). Codex supplies its
+   existing login flow, `(email, account_id)` pool key, raw `account_id` header mapping, and Codex
+   header classifier. Static-key `api_key_pool_env` routes use a shared key-pool adapter (no
+   `login_add` handler -> `/accounts add` prints exact `api_key_pool_env` config guidance instead of
+   calling `codex_login_run`). Quota failover on any built-in route is governed by that route's
+   `classify_quota` and `accounts.quota_failover` opt-in: fail-closed (`false`/no eligible verdict)
+   until a vendor's marker family is verified and explicitly enabled in the route matrix.
+4. **Custom `providers.<id>` routes (data-only defs have no C pointers)**: declarative adapter
+   config registered in `PROVIDER_FIELDS` under `providers.<id>.accounts.*`: explicit pool source
+   (`api_key_pool_env`, or opt-in `cred_store` pool slots keyed by that exact route ID) and an
+   optional named compiled-in classifier profile (or explicit typed allow-list of exact header
+   names/values and JSON `error.code` strings — no regex/eval). Custom routes default to
+   `quota_failover` disabled and NEVER implicitly inherit Codex/OpenAI marker maps; RR and
+   pin/unpin/list work whenever a pool exists. Every switch stays strictly inside that route ID.
+
 ## Rotation strategy and cadence
 
 - `failover` (default inside a configured pool): serve on selected active credential; change only
@@ -121,6 +196,13 @@ Cursor scope: RR cursor and failover selection are process-local per resolved ro
 `prepare` or per HTTP attempt; hard pin overrides RR. A resumed preferred binding is served on the
 first post-resume user turn, and the cursor positions there so turn two advances to its successor.
 
+Cursor alignment after selection changes (`D-CURSOR` rule): the first user turn after an explicit
+`pin` or preferred adoption serves that chosen account. After `unpin`, rotation resumes from the
+current serving account; after an in-turn failover switch, the newly serving account keeps serving
+for the rest of that user turn. After any of `pin`, `unpin`, preferred adoption, or failover switch,
+the RR cursor tracks the serving account so subsequent user turns advance to its next enabled,
+non-exhausted successor — never a stale pre-pin or pre-switch cursor position.
+
 ## Error and quota policy
 
 1. DIRECT failover on provider-classified, credential-specific quota-exhaustion HTTP 429. NO
@@ -146,10 +228,17 @@ first post-resume user turn, and the cursor positions there so turn two advances
    stay on current credential with bounded same-account handling (`src/transport/retry.c`
    `retry_should_attempt` and `TERMINAL_429_CODES`, where terminal quota codes stop with an error).
 5. OAuth 401/403 stays ONLY on existing same-account `recover` path (`codex_auth_recover` ->
-   `codex_login_ensure_fresh` forced refresh under existing guard) and NEVER triggers pool
-   failover. A dead refresh grant (`invalid_grant`) marks that pool entry disabled in memory and
-   returns an auth error on the current account (or D3 MISSING during resume); it never triggers
-   quota failover.
+   `codex_login_ensure_fresh` forced refresh under existing guard) and NEVER triggers quota
+   failover on the current account. A definitively rejected refresh grant (`invalid_grant`,
+   `refresh_token_reused`, `refresh_token_invalidated` on 4xx, never WAF/5xx/timeout) follows the
+   non-destructive lifecycle contract above (`hax-hlj.8`): the entry stays in store and
+   `/accounts list` marked `needs_relogin`, never deleted. Runtime behavior on that failure:
+   hard-pinned -> explicit per-account `needs_relogin` error naming `<label>` (never silent switch,
+   never blanket `not logged in` while healthy siblings exist); non-hard-pinned (including during
+   D3 preferred resume where `pin_explicit = 0`) -> exclude that entry for the pass (`disabled` in
+   the live pool view until next `recover` attempt or restart), continue on a healthy sibling /
+   route default per D3 `PROVIDER_PREFERRED_MISSING` rules with the specified notice. Never quota
+   failover from the `invalid_grant` signal itself.
 6. Bounded failover pass: each pool credential is tried AT MOST ONCE per pass (never A -> B -> A).
    Eligible quota 429 marks that credential `quota_exhausted` in memory only (never persisted),
    switches once to next enabled non-exhausted credential, rebuilds headers, and resends identical
@@ -231,7 +320,8 @@ Resume resolution of saved `account` (replaces hard pin at `src/agent_core.c:561
      `codex: session account unavailable` and chosen `<label>` (never `switched to account`, not
      `CODEX_ACCOUNT_CHANGED`).
 3. D3 DEFINITELY missing/removed (key not in stored pool or explicitly removed credential), or
-   permanent `invalid_grant` during preferred resume refresh (marks entry disabled in memory):
+   permanent `invalid_grant` during preferred resume refresh (entry kept in store marked
+   `needs_relogin` per `.8` lifecycle contract, disabled in the live pool view):
    continue on route default (or another enabled non-disabled pool account if default disabled),
    `account_pin` = adopted fallback pool key `F`, result `PROVIDER_PREFERRED_MISSING`, and queue
    ONE mismatch notice defined under Notices below (`codex: session account unavailable` prefix,

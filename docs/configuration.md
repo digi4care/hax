@@ -221,6 +221,7 @@ provider-dependent.
 | `provider` | `HAX_PROVIDER` | auto | Provider id. |
 | `model` | `HAX_MODEL` | — | Provider-specific model id. |
 | `effort` | `HAX_EFFORT` | — | Provider-specific reasoning effort; empty omits it. |
+| `accounts.strategy` | `HAX_ACCOUNTS_STRATEGY` | `failover` | Pool selection strategy (`failover` or `round-robin`); per-route override and rules in [Credential pools](#credential-pools). |
 | `system_prompt` | `HAX_SYSTEM_PROMPT` | built in | Replace the base prompt; `@path` reads a file; `(none)` removes the entire system message. |
 | `system_prompt_append` | `HAX_SYSTEM_PROMPT_APPEND` | — | Append text or an `@path` file to the base prompt. |
 | `no_env` | `HAX_NO_ENV` | off | Omit the Environment section. |
@@ -371,6 +372,140 @@ Keys in the `providers.anthropic-compatible` block:
 | `version` | `HAX_ANTHROPIC_VERSION` | `2023-06-01` | API version header. |
 
 When model metadata has no output limit, `max_tokens` falls back internally to 32000.
+
+### Credential pools
+
+A provider route can serve requests from a pool of credentials instead of a single key or login.
+Pools belong to the exact resolved route id, so each route keeps its own pool selection, hard pin,
+round-robin cursor, and in-memory quota-exhausted marks. Two custom routes that share a `base_url`
+or `api_key_env` (and shipped routes such as `opencode-zen` and `opencode-go` that share one key
+variable) still have separate pools and pins. As noted under
+[Provider settings](#provider-settings), pinned shipped routes such as `codex`, `openai`, and
+`anthropic` ignore `base_url` and `api` overrides, so a pool on one route is never redirected to
+another route's endpoint or protocol.
+
+`api_key_pool_env` and `accounts.*` keys for non-Codex routes live inside `providers.<id>` blocks
+and have no environment aliases of their own (apart from global `HAX_ACCOUNTS_STRATEGY`). A route's
+`accounts.<key>` in `config.json` or `state.json` overrides the same top-level `accounts.<key>` when
+one is set there.
+
+| Route setting (`providers.<id>`) | Purpose |
+| --- | --- |
+| `api_key_pool_env` | Comma-separated environment variable names holding API keys for an environment key pool. |
+| `accounts.strategy` | Per-route override for global `accounts.strategy`: `failover` or `round-robin`. |
+| `accounts.storage` | Pool backing: `"env"` (default, uses `api_key_pool_env`) or `"cred_store"` (reads rows from `auth.json`). |
+| `accounts.quota_failover` | Boolean opt-in to quota failover on non-Codex pools; default `false`. |
+| `accounts.classifier` | Optional named quota classifier profile; currently only `"codex-workspace-usage"`. |
+| `accounts.quota_header` | Response header name inspected by `accounts.quota_markers`. |
+| `accounts.quota_markers` | Comma-separated exact header values (paired with `accounts.quota_header`) that count as account quota exhaustion. |
+| `accounts.quota_error_codes` | Comma-separated exact `error.code` strings in a 429 JSON body that count as account quota exhaustion. |
+
+- `api_key_pool_env` lists variable names, never secret values: commas, spaces, and tabs around
+  names are trimmed and empty entries are ignored. The secrets stay in the process environment,
+  are never written to `auth.json`, and are never printed by `/accounts list` or pool errors.
+  The route counts as available once at least one listed variable has a non-empty value, though
+  `/accounts list` lists every configured name. On these pools `/accounts pin <name>` takes an
+  exact variable name, `/accounts unpin` releases the pin, `/accounts add` prints how to add a
+  variable and restart, and `/accounts remove` refuses (remove the name from config yourself).
+  Environment pools support `accounts.strategy` and opt-in quota failover. They apply to
+  non-Codex routes; the `codex` route always uses its ChatGPT login pool.
+- `accounts.strategy` accepts only the exact strings `failover` (the default) and `round-robin`.
+  `failover` sticks with the selected account across turns and only moves on eligible failures
+  (quota exhaustion where quota failover is enabled, or auth recovery described below).
+  `round-robin` advances once per top-level user turn over usable pool accounts, holding that
+  choice across tool calls, model round-trips, compaction subrequests, and same-account retries
+  within the turn. Hard `/accounts pin` overrides both. Round-robin advances never rewrite
+  `active_account_id` or `auth.json`; cursors and exhaustion marks live only in process memory.
+  Precedence has two parts: a per-route `providers.<id>.accounts.strategy` in `state.json` or
+  `config.json` wins over the global setting, including `HAX_ACCOUNTS_STRATEGY`. Without a
+  per-route key, global `accounts.strategy` follows the normal chain (`/config` process override,
+  then `HAX_ACCOUNTS_STRATEGY`, then `state.json`, then `config.json`, then `failover`). Because
+  the setting keeps empty values, an explicitly exported empty `HAX_ACCOUNTS_STRATEGY=""` also
+  counts as set; an invalid environment value warns
+  `invalid value '<value>' for accounts.strategy (expected failover or round-robin)` and runs as
+  `failover`. `/config accounts.strategy <value>` rejects invalid values outright. An invalid
+  value in a config file (global or per-route, nested or flat dotted, or a non-string value) is
+  stricter: hax warns `config: invalid accounts strategy value '<value>' for key <key> (expected
+  failover or round-robin)` and rejects that entire configuration file for the run (also warning
+  `ignoring malformed config at <path> (expected a JSON object)` for `config.json`, or
+  `ignoring malformed state at <path> (expected a JSON object)` for `state.json`) rather than
+  ignoring only the one key.
+- `accounts.storage` accepts only `"env"` or `"cred_store"`. Leaving it unset (or setting `"env"`)
+  uses `api_key_pool_env` when configured and falls back to the route's single `api_key` or
+  `api_key_env` otherwise. Any other value (for example `"file"`) warns
+  `provider '<id>': invalid accounts.storage value '<value>' — no account pool attached` and
+  attaches no account pool at all — it does not fall back to `api_key_pool_env` or a single key.
+- With `accounts.storage` set to `"cred_store"` on a non-Codex route, pool rows are read from
+  `~/.local/state/hax/auth.json` under that route's exact id as the top-level key (`providers.foo`
+  uses `"foo"`, never `"openai"` or `"codex"`). That entry holds an `accounts` array of row
+  objects and an optional `active_account_id` store default. Each row uses `account_id` (a
+  non-empty id, also read from `id` if `account_id` is absent) and `access_token`, plus optional
+  `email` and optional booleans `needs_relogin` and `disabled`. Rows with `needs_relogin: true`
+  or `disabled: true` are skipped for serving, pinning, and rotation but still appear in
+  `/accounts list` and can be removed. A row's canonical pool key is `<len>:<email>|<account_id>`
+  when `email` is non-empty (`<len>` is the byte length of the email, so the key stays unambiguous
+  even when the email contains `:` or `|`, as in `17:alice@example.com|acct-1`) and is the bare
+  `account_id` when no email is present. Without a pin, the pool starts on `active_account_id`
+  when that row is usable and otherwise on the first usable row. `/accounts list`, `/accounts pin`,
+  `/accounts unpin`, and `/accounts remove` manage rows under that route key without touching
+  other providers' `auth.json` entries; `/accounts remove` never sends tokens to a network
+  revocation endpoint. `/accounts pin` on a custom store pool requires that store pool to be
+  attached on the currently running provider. `/accounts add` on these pools does not write
+  `auth.json` rows or run OAuth: it currently prints `api_key_pool_env` setup guidance instead.
+  Custom store pools support `accounts.strategy` and opt-in quota failover just like key pools.
+
+Quota failover on non-Codex pools is fail-closed: it requires both `accounts.quota_failover`
+enabled and a matching classifier profile or explicit allow-list source. The Codex pool is the
+exception and does not use these opt-in keys: Codex quota failover is always enabled for
+hax-managed Codex pool credentials using the built-in `codex-workspace-usage` markers.
+
+- `accounts.quota_failover` takes JSON booleans `true`/`false` (strings `true`, `false`, `yes`,
+  `no`, `on`, `off`, `1`, `0` also work, case-insensitively) and defaults to `false`. An invalid
+  value warns `provider '<id>': invalid accounts.quota_failover value '<value>' — expected
+  boolean` and leaves failover disabled.
+- `accounts.classifier` selects a named built-in profile. Only `"codex-workspace-usage"` exists
+  today: it matches non-midstream HTTP 429 responses whose `x-codex-rate-limit-reached-type`
+  header is exactly `workspace_owner_usage_limit_reached` or `workspace_member_usage_limit_reached`.
+  An unknown name warns
+  `provider '<id>': unknown accounts.classifier '<name>' — quota failover disabled`
+  and disables quota failover even if custom allow-lists are also set. When a valid profile is
+  configured it takes precedence over custom allow-lists on the same route. Non-Codex routes
+  never implicitly borrow Codex marker rules unless you explicitly choose this profile. Leave
+  `accounts.quota_header` unset with this profile so it checks `x-codex-rate-limit-reached-type`.
+- `accounts.quota_header` names the response header to inspect; it must be a non-empty header
+  token without whitespace or `:`, and invalid names warn
+  `provider '<id>': invalid accounts.quota_header name '<name>' — ignored` and are ignored.
+  `accounts.quota_markers` is a comma-separated list of marker values: entries are split on
+  commas with surrounding spaces and tabs trimmed and empty entries ignored. Header names are
+  matched case-insensitively against `accounts.quota_header` while marker values are matched
+  case-sensitively. `quota_markers` entries only count when a valid `quota_header` is set. Leaving
+  `quota_header` unset captures the standard `x-codex-rate-limit-reached-type` header, which the
+  `codex-workspace-usage` profile uses automatically.
+- `accounts.quota_error_codes` is a comma-separated list of strings matched case-sensitively
+  against the string `error.code` field inside the top-level `error` object of the 429 JSON
+  response body (not `error.type`). It splits and trims like `quota_markers`, ignores empty
+  entries, and works on its own or alongside header markers.
+
+For a custom allow-list to count as a failover source it must contain at least one non-empty
+marker value paired with a valid `quota_header`, or at least one non-empty `quota_error_codes`
+entry. If `accounts.quota_failover` is true with neither a valid profile nor such a source, hax
+warns `provider '<id>': accounts.quota_failover is true without a valid classifier or quota
+markers/error codes — quota failover disabled` and keeps failover off. Even when enabled, failover
+never fires on ordinary rate-limit 429s without a matching marker or code, shared workspace
+credit-depletion responses whose markers are
+not allow-listed, 5xx responses, timeouts, transport errors, mid-stream failures, 401/403
+responses (which go through token refresh first), or cancelled requests. Failover never overrides
+a hard `/accounts pin`, never changes `active_account_id`, and never moves off the same provider
+route, model, endpoint, or wire format.
+
+Within one failover pass each pool credential is tried at most once (in-memory exhaustion marks
+skip accounts already tried, so hax never loops A → B → A). Hax prints one
+`<route>: switched to account <label>` notice per account switch; when no usable account remains
+it stops retrying that pass and reports
+`<route>: all pool accounts are quota-exhausted or unavailable — retry later or run /accounts`.
+Switch notices appear in the session view and on stderr as account-switch notices are drained.
+Exhaustion marks are memory-only and are never written to `auth.json`. For Codex's non-destructive
+refresh and `needs re-login` behavior, see [providers.md](./providers.md#codex).
 
 ### Provider-specific and development settings
 

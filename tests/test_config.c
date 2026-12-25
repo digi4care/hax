@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include <jansson.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 #include "diag.h"
 #include "harness.h"
 #include "xalloc.h"
+#include "providers/codex_accounts.h"
 #include "system/fs.h"
 
 /* Isolate resolution tests from the developer or CI environment. */
@@ -2292,6 +2294,292 @@ static void test_accounts_strategy_validation(void)
     }
     config_load(NULL);
 }
+
+static int load_accounts_strategy_capturing_stderr(const char *json_text, char *buf, size_t size)
+{
+    if (size)
+        buf[0] = '\0';
+    fflush(stderr);
+    int saved_stderr = dup(STDERR_FILENO);
+    if (saved_stderr < 0)
+        return -999;
+    FILE *capture = tmpfile();
+    if (!capture) {
+        close(saved_stderr);
+        return -999;
+    }
+    dup2(fileno(capture), STDERR_FILENO);
+    int rc = config_load(json_text);
+    fflush(stderr);
+    dup2(saved_stderr, STDERR_FILENO);
+    close(saved_stderr);
+    rewind(capture);
+    size_t nread = size ? fread(buf, 1, size - 1, capture) : 0;
+    if (size)
+        buf[nread] = '\0';
+    fclose(capture);
+    return rc;
+}
+
+static void test_accounts_strategy_nonstring_values_rejected_with_dump(void)
+{
+    char warn_buf[2048];
+    clear_env();
+    config_load(NULL);
+    EXPECT(load_accounts_strategy_capturing_stderr("{\"accounts\": {\"strategy\": 42}}", warn_buf,
+                                                   sizeof(warn_buf)) != 0);
+    EXPECT(strstr(warn_buf, "42") != NULL);
+    EXPECT(strstr(warn_buf, "accounts.strategy") != NULL);
+    EXPECT(load_accounts_strategy_capturing_stderr("{\"accounts\": {\"strategy\": [1, 2]}}",
+                                                   warn_buf, sizeof(warn_buf)) != 0);
+    EXPECT(strstr(warn_buf, "accounts.strategy") != NULL);
+    clear_env();
+    config_load(NULL);
+}
+
+static void test_accounts_strategy_valid_exact_strings(void)
+{
+    const struct config_setting *st = config_setting_find("accounts.strategy");
+    EXPECT(st != NULL);
+    const char *valid[] = {"failover", "round-robin"};
+    const char *invalid[] = {
+        NULL,
+        "",
+        "FAILOVER",
+        "Round-Robin",
+        "ROUND-ROBIN",
+        " failover",
+        "failover ",
+        "round-robin ",
+        "round_robin",
+        "failover-now",
+        "\tfailover",
+        "failover\n",
+        "failover round-robin",
+    };
+    for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        EXPECT(config_accounts_strategy_valid(valid[i]) == 1);
+        EXPECT(config_value_valid(st, valid[i]) == 1);
+    }
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        EXPECT(config_accounts_strategy_valid(invalid[i]) == 0);
+        EXPECT(config_value_valid(st, invalid[i]) == 0);
+    }
+    EXPECT(config_value_valid(st, NULL) == 0);
+    EXPECT(config_value_valid(NULL, "failover") == 0);
+}
+
+static void test_accounts_strategy_rejection_case(const char *json_text, const char *rendered,
+                                                  const char *key_name)
+{
+    unsetenv("HAX_ACCOUNTS_STRATEGY");
+    config_set_override("accounts.strategy", NULL);
+    EXPECT(config_load("{\"accounts\":{\"strategy\":\"round-robin\"}}") == 0);
+
+    char warn[1024];
+    int rc = load_accounts_strategy_capturing_stderr(json_text, warn, sizeof(warn));
+    EXPECT(rc == -1);
+    char expected[512];
+    snprintf(expected, sizeof(expected),
+             "config: invalid accounts strategy value '%s' for key %s (expected failover or "
+             "round-robin)",
+             rendered, key_name);
+    EXPECT(strstr(warn, expected) != NULL);
+    /* A failed load leaves the file tier cleared rather than applying partial config. */
+    EXPECT(config_json_node("accounts.strategy") == NULL);
+    EXPECT_STR_EQ(config_str("accounts.strategy"), "failover");
+    config_load(NULL);
+}
+
+static void test_accounts_strategy_load_rejections(void)
+{
+    clear_env();
+    config_load(NULL);
+
+    /* Valid values load cleanly at global and route scope. */
+    EXPECT(config_load("{\"accounts\":{\"strategy\":\"failover\"}}") == 0);
+    EXPECT_STR_EQ(config_str("accounts.strategy"), "failover");
+    EXPECT(config_load("{\"accounts\":{\"strategy\":\"round-robin\"},"
+                       "\"providers\":{\"codex\":{\"accounts\":{\"strategy\":\"failover\"}}}}") ==
+           0);
+    EXPECT_STR_EQ(config_str("providers.codex.accounts.strategy"), "failover");
+
+    const char *bad_values[] = {
+        "", "FAILOVER", "Round-Robin", " failover", "failover ", "round_robin", "failover-now",
+    };
+    for (size_t i = 0; i < sizeof(bad_values) / sizeof(bad_values[0]); i++) {
+        json_t *doc = json_pack("{s:{s:s}}", "accounts", "strategy", bad_values[i]);
+        char *text = json_dumps(doc, JSON_COMPACT);
+        json_decref(doc);
+        test_accounts_strategy_rejection_case(text, bad_values[i], "accounts.strategy");
+        free(text);
+    }
+
+    /* Non-string JSON nodes at global accounts.strategy. */
+    json_t *non_strings[] = {json_null(),       json_true(),  json_false(),
+                             json_integer(123), json_array(), json_object()};
+    const char *rendered[] = {"null", "true", "false", "123", "[]", "{}"};
+    for (size_t i = 0; i < sizeof(non_strings) / sizeof(non_strings[0]); i++) {
+        json_t *doc = json_pack("{s:{s:O}}", "accounts", "strategy", non_strings[i]);
+        char *text = json_dumps(doc, JSON_COMPACT);
+        test_accounts_strategy_rejection_case(text, rendered[i], "accounts.strategy");
+        free(text);
+    }
+
+    /* Route override rejects invalid values with route-specific key in warning. */
+    test_accounts_strategy_rejection_case(
+        "{\"providers\":{\"codex\":{\"accounts\":{\"strategy\":\"round_robin\"}}}}", "round_robin",
+        "providers.codex.accounts.strategy");
+    test_accounts_strategy_rejection_case(
+        "{\"providers\":{\"codex\":{\"accounts\":{\"strategy\":123}}}}", "123",
+        "providers.codex.accounts.strategy");
+    /* Flat dotted route key. */
+    test_accounts_strategy_rejection_case(
+        "{\"providers.codex.accounts.strategy\":\"failover-now\"}", "failover-now",
+        "providers.codex.accounts.strategy");
+    /* Flat dotted global key. */
+    test_accounts_strategy_rejection_case("{\"accounts.strategy\":\"FAILOVER\"}", "FAILOVER",
+                                          "accounts.strategy");
+    config_load(NULL);
+}
+
+static void test_accounts_strategy_tier_coverage_edges(void)
+{
+    clear_env();
+    config_set_override("accounts.strategy", NULL);
+    config_load(NULL);
+
+    /* Empty root: no accounts.strategy node, non-object/missing providers, no top-level keys. */
+    EXPECT(config_load("{}") == 0);
+    EXPECT_STR_EQ(config_str("accounts.strategy"), "failover");
+
+    /* Valid global + route nodes exercise the valid strategy_node_valid arms of && guards. */
+    EXPECT(config_load("{\"accounts\":{\"strategy\":\"failover\"},"
+                       "\"providers\":{\"a\":{\"accounts\":{\"strategy\":\"round-robin\"}}}}") ==
+           0);
+    EXPECT_STR_EQ(config_str("providers.a.accounts.strategy"), "round-robin");
+
+    /* Empty providers object (loop body never runs) vs non-object providers value. */
+    EXPECT(config_load("{\"providers\": {}}") == 0);
+    EXPECT(config_load("{\"providers\": []}") == 0);
+
+    /* Non-object provider block is skipped via continue; later valid block still checked. */
+    EXPECT(config_load("{\"providers\": {\"a\": 123, \"b\": {}}}") == 0);
+    EXPECT(
+        config_load(
+            "{\"providers\": {\"a\": 123, \"b\": {\"accounts\": {\"strategy\": \"failover\"}}}}") ==
+        0);
+
+    /* Flat dotted provider strategy keys: valid literal key, empty provider id (len==28),
+     * non-suffix key, and mixed unrelated keys. */
+    EXPECT(config_load("{\"providers.foo.accounts.strategy\": \"round-robin\", \"other\": 1}") ==
+           0);
+    EXPECT_STR_EQ(config_str("providers.foo.accounts.strategy"), "round-robin");
+    EXPECT(config_load("{\"providers..accounts.strategy\": \"round-robin\"}") == 0);
+    EXPECT(config_load("{\"providers.longenoughname.accounts.failover\": \"round-robin\"}") == 0);
+
+    config_load(NULL);
+}
+
+static void test_accounts_strategy_precedence_env_file_override(void)
+{
+    clear_env();
+    config_set_override("accounts.strategy", NULL);
+    config_load(NULL);
+    config_load_state(NULL);
+
+    EXPECT_STR_EQ(config_str("accounts.strategy"), "failover");
+    EXPECT_STR_EQ(config_source("accounts.strategy"), "default");
+
+    /* State tier beats committed file; env beats state; run override beats env. */
+    EXPECT(config_load("{\"accounts\":{\"strategy\":\"failover\"}}") == 0);
+    EXPECT_STR_EQ(config_str("accounts.strategy"), "failover");
+    EXPECT(config_load_state("{\"accounts\":{\"strategy\":\"round-robin\"}}") == 0);
+    EXPECT_STR_EQ(config_str("accounts.strategy"), "round-robin");
+    EXPECT_STR_EQ(config_source("accounts.strategy"), "state");
+
+    setenv("HAX_ACCOUNTS_STRATEGY", "failover", 1);
+    EXPECT_STR_EQ(config_str("accounts.strategy"), "failover");
+    EXPECT_STR_EQ(config_source("accounts.strategy"), "env");
+
+    config_set_override("accounts.strategy", "round-robin");
+    EXPECT_STR_EQ(config_str("accounts.strategy"), "round-robin");
+    EXPECT_STR_EQ(config_source("accounts.strategy"), "run");
+
+    config_set_override("accounts.strategy", NULL);
+    EXPECT_STR_EQ(config_str("accounts.strategy"), "failover"); /* env */
+    unsetenv("HAX_ACCOUNTS_STRATEGY");
+    EXPECT_STR_EQ(config_str("accounts.strategy"), "round-robin"); /* state */
+
+    /* Env tier is not pre-validated at config_load: config_str returns the env string raw. */
+    setenv("HAX_ACCOUNTS_STRATEGY", "round_robin", 1);
+    EXPECT_STR_EQ(config_str("accounts.strategy"), "round_robin");
+    EXPECT(config_accounts_strategy_valid(config_str("accounts.strategy")) == 0);
+    unsetenv("HAX_ACCOUNTS_STRATEGY");
+
+    config_load_state(NULL);
+    config_load(NULL);
+    EXPECT_STR_EQ(config_str("accounts.strategy"), "failover");
+    EXPECT_STR_EQ(config_source("accounts.strategy"), "default");
+}
+static size_t cfg_ac5_alloc_calls;
+static size_t cfg_ac5_fail_on;
+
+static void *cfg_ac5_fault_malloc(size_t size)
+{
+    cfg_ac5_alloc_calls++;
+    if (cfg_ac5_fail_on != 0 && cfg_ac5_alloc_calls == cfg_ac5_fail_on) {
+        cfg_ac5_fail_on = 0;
+        return NULL;
+    }
+    return malloc(size);
+}
+
+static void test_accounts_strategy_nonstrategy_key_and_dump_fault(void)
+{
+    clear_env();
+    config_set_override("accounts.strategy", NULL);
+    config_load(NULL);
+
+    /* Non-string strategy node outside providers.* / accounts.strategy: passes tier validation,
+     * reaches codex_rotation_strategy_for with a non-NULL non-string JSON node. */
+    EXPECT(config_load("{\"custom\":{\"foo\":{\"accounts\":{\"strategy\":42}}}}") == 0);
+    const json_t *node = config_json_node("custom.foo.accounts.strategy");
+    EXPECT(node != NULL);
+    EXPECT(json_is_integer(node));
+    EXPECT(codex_rotation_strategy_for("custom.foo") == CODEX_ROTATION_FAILOVER);
+
+    /* Non-string invalid accounts.strategy passes node to strategy_failure's json_dumps arm. */
+    EXPECT(config_load("{\"accounts\":{\"strategy\":42}}") == -1);
+
+    /* Fault-inject json_dumps allocations inside strategy_failure so rendered == NULL takes the
+     * xstrdup("") fallback arm; every call must still fail cleanly with -1. */
+    size_t clean_rejects = 0;
+    for (size_t k = 1; k <= 48; k++) {
+        cfg_ac5_alloc_calls = 0;
+        cfg_ac5_fail_on = k;
+        json_set_alloc_funcs(cfg_ac5_fault_malloc, free);
+        int rc = config_load("{\"accounts\":{\"strategy\":42}}");
+        json_set_alloc_funcs(malloc, free);
+        EXPECT(rc == -1);
+        clean_rejects++;
+    }
+    EXPECT(clean_rejects == 48);
+
+    /* object_get_dotted residuals: segment >= 64 chars and non-object intermediate segment. */
+    EXPECT(config_load("{}") == 0);
+    char long_key[80];
+    memset(long_key, 'a', 65);
+    memcpy(long_key + 65, ".x", 3);
+    EXPECT(config_json_node(long_key) == NULL);
+    EXPECT(config_load("{\"a\":5}") == 0);
+    EXPECT(config_json_node("a.b") == NULL);
+
+    config_set_override("accounts.strategy", NULL);
+    config_load(NULL);
+    config_load_state(NULL);
+}
+
 int main(void)
 {
     test_load_validation();
@@ -2311,6 +2599,11 @@ int main(void)
     test_accounts_strategy_setting();
     test_null_key_config_value_valid();
     test_accounts_strategy_validation();
+    test_accounts_strategy_valid_exact_strings();
+    test_accounts_strategy_nonstring_values_rejected_with_dump();
+    test_accounts_strategy_load_rejections();
+    test_accounts_strategy_tier_coverage_edges();
+    test_accounts_strategy_precedence_env_file_override();
     test_default_on_unset_and_invalid();
     test_env_wins_over_file();
     test_empty_means_unset();
@@ -2357,6 +2650,7 @@ int main(void)
     test_parse_duration_with_suffix();
     test_parse_duration_whitespace();
     test_parse_duration_invalid();
+    test_accounts_strategy_nonstrategy_key_and_dump_fault();
 
     T_REPORT();
 }

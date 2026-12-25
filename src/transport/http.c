@@ -40,6 +40,8 @@ struct sse_request_state {
     CURL *curl; /* borrowed; needed to classify body bytes by response status */
     long retry_after_ms;
     char rate_limit_reached_type[64];
+    char custom_quota_marker[64];
+    const char *quota_marker_header; /* borrowed for duration of http_sse_post_ex */
 };
 
 struct buffered_request_state {
@@ -231,6 +233,16 @@ static void capture_rate_limit_marker(char *value, size_t len, char *out, size_t
     out[len] = '\0';
 }
 
+static int marker_header_name_valid(const char *name)
+{
+    if (!name || !*name)
+        return 0;
+    for (const char *p = name; *p; p++)
+        if (*p == ':' || *p == '\r' || *p == '\n' || (unsigned char)*p < 32)
+            return 0;
+    return 1;
+}
+
 static size_t capture_sse_header(char *data, size_t size, size_t count, void *user)
 {
     static const char retry_after[] = "Retry-After:";
@@ -248,6 +260,14 @@ static size_t capture_sse_header(char *data, size_t size, size_t count, void *us
         capture_rate_limit_marker(data + sizeof(marker) - 1, len - (sizeof(marker) - 1),
                                   state->rate_limit_reached_type,
                                   sizeof(state->rate_limit_reached_type));
+    }
+    if (marker_header_name_valid(state->quota_marker_header)) {
+        size_t name_len = strlen(state->quota_marker_header);
+        if (len > name_len && data[name_len] == ':' &&
+            strncasecmp(data, state->quota_marker_header, name_len) == 0)
+            capture_rate_limit_marker(data + name_len + 1, len - name_len - 1,
+                                      state->custom_quota_marker,
+                                      sizeof(state->custom_quota_marker));
     }
     return len;
 }
@@ -275,9 +295,10 @@ static size_t receive_sse_data(char *data, size_t size, size_t count, void *user
     return len;
 }
 
-int http_sse_post(const char *url, const char *const *headers, const char *body, size_t body_len,
-                  long idle_timeout_s, sse_cb callback, void *user, http_tick_cb tick,
-                  void *tick_user, struct http_response *response)
+int http_sse_post_ex(const char *url, const char *const *headers, const char *body, size_t body_len,
+                     long idle_timeout_s, sse_cb callback, void *user, http_tick_cb tick,
+                     void *tick_user, const char *quota_marker_header,
+                     struct http_response *response)
 {
     memset(response, 0, sizeof(*response));
 
@@ -297,6 +318,8 @@ int http_sse_post(const char *url, const char *const *headers, const char *body,
     struct sse_request_state state = {
         .tick = {.callback = tick, .user = tick_user},
         .curl = curl,
+        .quota_marker_header =
+            marker_header_name_valid(quota_marker_header) ? quota_marker_header : NULL,
     };
     struct traced_sse_callback traced = {.callback = callback, .user = user};
     if (trace_enabled())
@@ -341,6 +364,8 @@ int http_sse_post(const char *url, const char *const *headers, const char *body,
     response->retry_after_ms = state.retry_after_ms;
     memcpy(response->rate_limit_reached_type, state.rate_limit_reached_type,
            sizeof(response->rate_limit_reached_type));
+    memcpy(response->custom_quota_marker, state.custom_quota_marker,
+           sizeof(response->custom_quota_marker));
     if (state.tick.cancelled) {
         response->cancelled = 1;
     } else if (result != CURLE_OK) {
@@ -354,6 +379,14 @@ int http_sse_post(const char *url, const char *const *headers, const char *body,
     sse_parser_free(&state.parser);
     buf_free(&state.error_body);
     return result == CURLE_OK ? 0 : -1;
+}
+
+int http_sse_post(const char *url, const char *const *headers, const char *body, size_t body_len,
+                  long idle_timeout_s, sse_cb callback, void *user, http_tick_cb tick,
+                  void *tick_user, struct http_response *response)
+{
+    return http_sse_post_ex(url, headers, body, body_len, idle_timeout_s, callback, user, tick,
+                            tick_user, NULL, response);
 }
 
 static size_t receive_buffered_data(char *data, size_t size, size_t count, void *user)

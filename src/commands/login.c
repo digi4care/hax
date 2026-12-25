@@ -7,6 +7,7 @@
 
 #include "agent.h"
 #include "provider.h"
+#include "select.h"
 #include "xalloc.h"
 #include "providers/codex.h"
 #include "providers/codex_login.h"
@@ -128,6 +129,9 @@ void login_command(struct agent_state *state, const char *argument)
                    strcmp(provider_stable_id(state->provider), method->provider_id) == 0;
         if (live)
             method->adopt(state->provider);
+        else if (!state->provider)
+            select_provider(state,
+                            method->provider_id); /* attach first login in no-provider state */
         else
             ui_note("run /provider to switch to %s", method_label(method));
     }

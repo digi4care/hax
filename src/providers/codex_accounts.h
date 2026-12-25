@@ -27,6 +27,9 @@ struct codex_account_cred {
     /* Set in-memory when this account hit an eligible credential-quota 429: skipped by RR and
      * failover until pool reload or process exit. Never persisted. */
     int quota_exhausted;
+    /* Persisted on the pool entry when a refresh grant was definitively rejected. Skipped by
+     * rotation and pin until a successful re-login upserts tokens or the entry is removed. */
+    int needs_relogin;
 };
 
 struct codex_account_pool {
@@ -109,11 +112,17 @@ json_t *codex_accounts_entry_find(json_t *entry, const char *pool_key);
  * account_id was present, its canonical pool key as "active_account_id". */
 void codex_accounts_entry_migrate(json_t *entry);
 
-/* Insert or replace `account` (borrowed; must carry account_id, access_token, refresh_token)
- * matched by canonical pool key (`codex_accounts_object_pool_key`), make it the active account
- * with canonical pool key as active_account_id, and return the owned replacement entry.
- * `entry` may be NULL or an object without legacy credentials, which creates a fresh pool
- * entry. */
+/* Overlay `account` (borrowed; must carry account_id, access_token, refresh_token) onto the
+ * existing row matched by canonical pool key (or, when `account` has no email, the single existing
+ * row with that account_id regardless of its stored email), else append it. Returns NULL without
+ * modifying anything when an email-less upsert matches more than one distinct stored row sharing
+ * that account_id (ambiguous multi-user workspace). Only non-empty fields present in `account`
+ * overwrite stored fields (`id_token` only when its decoded email claim is non-empty and matches
+ * any existing `id_token` email, so an email-less JWT never re-keys a composite row) — absent
+ * token/note/custom fields on an existing row are preserved; a new row receives the present
+ * fields. Makes it active with its final canonical pool key as
+ * active_account_id, clears needs_relogin, and returns the owned deep-copied entry. Sibling rows
+ * are untouched; `entry` may be NULL or lack legacy credentials. */
 json_t *codex_accounts_entry_upsert(json_t *entry, const json_t *account);
 
 /* Remove the first account matching canonical pool key `account_id` (bare account_id fallback)

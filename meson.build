@@ -119,6 +119,7 @@ sources = files(
     'src/commands/tasks.c',
     'src/commands/usage.c',
 
+    'src/providers/account_pool.c',
     'src/providers/anthropic_body.c',
     'src/providers/anthropic_events.c',
     'src/providers/anthropic_models.c',

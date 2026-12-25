@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <jansson.h>
+#include <jansson_config.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>

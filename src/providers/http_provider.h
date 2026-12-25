@@ -42,6 +42,10 @@ struct http_auth_ops {
      * handling to the transport policy. */
     int (*failover)(void *auth, const struct http_quota_evidence *evidence, http_tick_cb tick,
                     void *tick_user);
+    /* Optional read-only pool credential count for sizing the transport failover budget on
+     * uncapped pools. Pool failover hooks still self-bound by marking tried credentials and
+     * returning 0 when none remain; NULL keeps the default transport ceiling. */
+    size_t (*pool_size)(const void *auth);
     /* Owned user-facing message for a terminal unauthorized failure, logged out or rejected.
      * May record state so the next operation re-evaluates credentials. */
     char *(*unauthorized_message)(void *auth);
@@ -75,6 +79,22 @@ struct http_auth_source {
  * (registry.h), its capability hooks installed. NULL after reporting a user-actionable error;
  * callers normally go through provider_construct instead. */
 struct provider *http_provider_new(const struct provider_def *def);
+
+enum http_provider_pool_kind {
+    HTTP_PROVIDER_POOL_NONE = 0,
+    HTTP_PROVIDER_POOL_CODEX,
+    HTTP_PROVIDER_POOL_ENV,
+    HTTP_PROVIDER_POOL_STORE,
+};
+
+/* Which credential pool family this provider was constructed with (NONE for NULL). */
+enum http_provider_pool_kind http_provider_pool_kind(const struct provider *provider);
+
+/* Reload dynamic pool credentials from persistent cred_store without mutating it. Delegates
+ * Codex routes to Codex reload, reloads STORE pools in place, and is a 0-returning no-op for
+ * ENV key pools and single-key providers. Returns 0 on success (including an absent or now
+ * empty pool entry) or -1 on store read/parse failure leaving in-memory pool state intact. */
+int http_provider_reload_auth(struct provider *provider);
 
 /* Availability for the /provider picker, from the same def and config resolution as
  * construction. A keyed (cloud) def — one with a declared api_key_env or an inline api_key —

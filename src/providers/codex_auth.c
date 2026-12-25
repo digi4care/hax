@@ -10,6 +10,7 @@
 #include "diag.h"
 #include "provider.h"
 #include "xalloc.h"
+#include "providers/account_pool.h"
 #include "providers/codex_accounts.h"
 #include "providers/codex_login.h"
 #include "providers/http_provider.h"
@@ -259,13 +260,10 @@ void codex_auth_release(struct codex_auth *auth)
 
 enum codex_quota_verdict codex_classify_quota(const struct http_quota_evidence *evidence)
 {
-    if (!evidence || evidence->status != 429 || evidence->died_midstream ||
-        !evidence->rate_limit_marker)
-        return CODEX_QUOTA_NOT_ELIGIBLE;
-    if (strcmp(evidence->rate_limit_marker, "workspace_owner_usage_limit_reached") == 0 ||
-        strcmp(evidence->rate_limit_marker, "workspace_member_usage_limit_reached") == 0)
-        return CODEX_QUOTA_CREDENTIAL_ELIGIBLE;
-    return CODEX_QUOTA_NOT_ELIGIBLE;
+    const struct pool_classifier_profile *profile = pool_classifier_find("codex-workspace-usage");
+    return pool_classifier_match(profile, "x-codex-rate-limit-reached-type", evidence)
+               ? CODEX_QUOTA_CREDENTIAL_ELIGIBLE
+               : CODEX_QUOTA_NOT_ELIGIBLE;
 }
 
 int codex_route_quota_failover_enabled(const char *route_provider_id)
@@ -275,42 +273,30 @@ int codex_route_quota_failover_enabled(const char *route_provider_id)
 
 static void sync_pool_cred(struct codex_auth_session *session);
 
-struct rotation_notice_node {
-    char *text;
-    struct rotation_notice_node *next;
-};
-
 struct codex_auth_session {
     struct codex_auth auth;
     /* In-memory view of the stored account pool, loaded on demand and kept current when the
-     * session's own refresh rotates a token. Index SIZE_MAX means the live credential does not
-     * come from the pool (e.g. the codex CLI fallback). */
+     * session's own refresh rotates a token. Index SIZE_MAX in sel.current means the live
+     * credential does not come from the pool (e.g. the codex CLI fallback). */
     struct codex_account_pool pool;
-    size_t current_account;
-    /* FIFO of owned user-facing switch and fallback notices; popped one at a time by
-     * codex_auth_session_take_rotation_notice(). */
-    struct rotation_notice_node *notices_head;
-    struct rotation_notice_node *notices_tail;
+    /* Route-agnostic selection state (pin_key binding, hard pin flag, RR cursor hold, quota
+     * pass exhaustion and FIFO notices); transitions live in account_pool. */
+    struct pool_state sel;
     /* Set when a request with borrowed credentials is rejected as unauthenticated, so the next one
      * re-reads the codex CLI's auth.json and picks up a token it refreshed meanwhile. hax-owned
      * credentials refresh through codex_login_ensure_fresh instead. */
     int auth_stale;
     /* The last forced recovery failed transiently, so its 401 advises a retry, not /login. */
     int refresh_transient;
-    /* Local pool key of the session's binding (D4): `account_id` returns this while `auth` and
-     * `pool.active` may move across failover. Never rewritten by failover. */
-    char *account_pin;
-    /* Set only by an explicit hard pin (/accounts pin): blocks quota failover and RR. A resumed
-     * preferred binding sets account_pin with pin_explicit = 0. */
-    int pin_explicit;
     /* Reloading found credentials for a different account, so requests report that instead of
      * "not logged in". */
     int account_blocked;
-    /* Set when an eligible quota 429 finds no untried pool account left this pass. */
-    int pool_exhausted;
-    /* Round-robin serves the initial/preferred credential on the first user turn and advances
-     * on each subsequent turn. */
-    int rr_hold_once;
+    /* Set when a turn's 401 recovery refreshed and retried the current token; a repeat 401 after
+     * that allows unpinned sibling failover. Reset on turn start and account adoption. */
+    int auth_refreshed_stream;
+    /* Set when the current account's refresh grant was rejected and it stays bound (hard pin or
+     * no healthy sibling): terminal auth errors name this account, never CODEX_NOT_LOGGED_IN. */
+    int relogin_rejected;
     char *config_prefix;      /* "providers.<id>" for route-scoped accounts.strategy */
     int route_quota_failover; /* static marker-map lookup for this exact route provider id */
 };
@@ -335,7 +321,7 @@ static int load_session_pool(struct codex_auth_session *session)
         session->pool.active = 0;
         loaded = 1;
     }
-    session->current_account = SIZE_MAX;
+    session->sel.current = SIZE_MAX;
     return loaded;
 }
 
@@ -353,44 +339,87 @@ static char *auth_pool_key(const struct codex_auth *auth)
 static void sync_current_account(struct codex_auth_session *session)
 {
     char *key = auth_pool_key(&session->auth);
-    session->current_account = codex_account_pool_index(&session->pool, key);
+    session->sel.current = codex_account_pool_index(&session->pool, key);
     free(key);
 }
 
-static size_t pool_next_usable(const struct codex_auth_session *session, size_t from)
+static size_t session_pool_count_cb(void *ctx)
 {
-    if (session->pool.count < 2)
-        return SIZE_MAX;
-    for (size_t step = 1; step < session->pool.count; step++) {
-        size_t index = (from + step) % session->pool.count;
-        if (!session->pool.accounts[index].disabled &&
-            !session->pool.accounts[index].quota_exhausted)
-            return index;
-    }
-    return SIZE_MAX;
+    return ((struct codex_auth_session *)ctx)->pool.count;
 }
 
-static size_t pool_first_usable_from(const struct codex_auth_session *session, size_t start)
+static int session_pool_usable_cb(void *ctx, size_t index)
 {
-    if (session->pool.count == 0)
-        return SIZE_MAX;
-    if (start >= session->pool.count)
-        start = 0;
-    for (size_t step = 0; step < session->pool.count; step++) {
-        size_t index = (start + step) % session->pool.count;
-        if (!session->pool.accounts[index].disabled &&
-            !session->pool.accounts[index].quota_exhausted)
-            return index;
-    }
-    return SIZE_MAX;
+    const struct codex_account_cred *cred =
+        &((struct codex_auth_session *)ctx)->pool.accounts[index];
+    return !cred->disabled && !cred->quota_exhausted && !cred->needs_relogin;
+}
+
+static int session_pool_pinnable_cb(void *ctx, size_t index)
+{
+    const struct codex_account_cred *cred =
+        &((struct codex_auth_session *)ctx)->pool.accounts[index];
+    return !cred->disabled && !cred->needs_relogin;
+}
+
+static void session_pool_mark_quota_cb(void *ctx, size_t index)
+{
+    ((struct codex_auth_session *)ctx)->pool.accounts[index].quota_exhausted = 1;
+}
+
+static size_t session_pool_default_cb(void *ctx)
+{
+    const struct codex_auth_session *session = ctx;
+    return session->pool.active < session->pool.count ? session->pool.active : SIZE_MAX;
+}
+
+static char *session_pool_key_cb(void *ctx, size_t index)
+{
+    return codex_account_cred_pool_key(&((struct codex_auth_session *)ctx)->pool.accounts[index]);
+}
+
+static const char *session_pool_id_cb(void *ctx, size_t index)
+{
+    return ((struct codex_auth_session *)ctx)->pool.accounts[index].account_id;
+}
+
+static const char *session_pool_label_cb(void *ctx, size_t index)
+{
+    const struct codex_auth_session *session = ctx;
+    const struct codex_account_cred *cred = &session->pool.accounts[index];
+    return codex_account_label(cred->email, cred->account_id);
+}
+
+static struct pool_hooks session_pool_hooks(struct codex_auth_session *session)
+{
+    return (struct pool_hooks){
+        .ctx = session,
+        .count = session_pool_count_cb,
+        .is_usable = session_pool_usable_cb,
+        .mark_quota_exhausted = session_pool_mark_quota_cb,
+        .default_index = session_pool_default_cb,
+        .key_at = session_pool_key_cb,
+        .label_at = session_pool_label_cb,
+    };
+}
+
+static struct pool_target_source session_pool_target_source(struct codex_auth_session *session)
+{
+    return (struct pool_target_source){
+        .count = session->pool.count,
+        .ctx = session,
+        .key_of = session_pool_key_cb,
+        .label_of = session_pool_label_cb,
+        .id_of = NULL,
+        .is_enabled = session_pool_pinnable_cb,
+    };
 }
 
 static void set_pool_binding(struct codex_auth_session *session, size_t index)
 {
-    char *key = codex_account_cred_pool_key(&session->pool.accounts[index]);
-    free(session->account_pin);
-    session->account_pin = key;
-    session->pin_explicit = 0;
+    char *key = session_pool_key_cb(session, index);
+    pool_state_bind(&session->sel, key, index, 0);
+    free(key);
 }
 
 /* Adopt one account's pool credential as the live auth, keeping the pool copy in step with a
@@ -409,31 +438,17 @@ static void adopt_pool_account(struct codex_auth_session *session, size_t index)
                                                      : NULL,
         .source = CODEX_AUTH_SOURCE_HAX,
     };
-    session->current_account = index;
+    session->sel.current = index;
     session->pool.active = index;
     session->account_blocked = 0;
     session->auth_stale = 0;
-}
-
-static void queue_notice_text(struct codex_auth_session *session, char *owned_text)
-{
-    if (!owned_text)
-        return;
-    struct rotation_notice_node *node = xcalloc(1, sizeof(*node));
-    node->text = owned_text;
-    if (session->notices_tail)
-        session->notices_tail->next = node;
-    else
-        session->notices_head = node;
-    session->notices_tail = node;
+    session->relogin_rejected = 0;
+    session->auth_refreshed_stream = 0;
 }
 
 static void set_rotation_notice(struct codex_auth_session *session, size_t index)
 {
-    const char *label = session->pool.accounts[index].email
-                            ? session->pool.accounts[index].email
-                            : session->pool.accounts[index].account_id;
-    queue_notice_text(session, xasprintf("codex: switched to account %s", label));
+    pool_state_queue_switch_notice(&session->sel, session_pool_label_cb(session, index));
 }
 
 /* Credential-quota failover: rotate only on an allow-listed 429 usage-limit marker (never on
@@ -448,31 +463,48 @@ static int codex_auth_failover(void *auth, const struct http_quota_evidence *evi
     struct codex_auth_session *session = auth;
 
     /* Report pool exhaustion only for this response's exhausted failover pass. */
-    session->pool_exhausted = 0;
+    session->sel.pool_exhausted = 0;
+    /* A repeat 401 after this turn's forced refresh already renewed the current token means the
+     * renewed credential itself is rejected. Unpinned sessions fall back to a healthy sibling
+     * once (bounded: flag cleared on switch) without touching pins or store bindings. */
+    if (evidence && evidence->status == 401) {
+        if (!session->auth_refreshed_stream || session->sel.pin_explicit ||
+            session->auth.source != CODEX_AUTH_SOURCE_HAX || session->pool.count == 0)
+            return 0;
+        if (session->sel.current == SIZE_MAX || session->sel.current >= session->pool.count)
+            sync_current_account(session);
+        struct pool_hooks hooks = session_pool_hooks(session);
+        size_t from = session->sel.current;
+        size_t next =
+            from != SIZE_MAX ? pool_next_usable(&hooks, from) : pool_first_usable_from(&hooks, 0);
+        if (next == SIZE_MAX)
+            return 0;
+        session->auth_refreshed_stream = 0;
+        adopt_pool_account(session, next);
+        set_pool_binding(session, next);
+        set_rotation_notice(session, next);
+        return 1;
+    }
     if (codex_classify_quota(evidence) != CODEX_QUOTA_CREDENTIAL_ELIGIBLE)
         return 0;
-    if (session->pin_explicit || !session->route_quota_failover ||
+    if (session->sel.pin_explicit || !session->route_quota_failover ||
         session->auth.source != CODEX_AUTH_SOURCE_HAX || session->pool.count == 0)
         return 0;
 
-    if (session->current_account == SIZE_MAX || session->current_account >= session->pool.count)
+    if (session->sel.current == SIZE_MAX || session->sel.current >= session->pool.count)
         sync_current_account(session);
-    size_t from = session->current_account;
+    size_t from = session->sel.current;
     if (from == SIZE_MAX || from >= session->pool.count)
         from = session->pool.active < session->pool.count ? session->pool.active : 0;
-    session->current_account = from;
-    session->pool.accounts[from].quota_exhausted = 1;
+    session->sel.current = from;
 
-    size_t next = pool_next_usable(session, from);
-    if (next != SIZE_MAX) {
-        adopt_pool_account(session, next);
-        set_rotation_notice(session, next);
-        session->pool_exhausted = 0;
-        return 1;
-    }
+    struct pool_hooks hooks = session_pool_hooks(session);
+    size_t next = pool_quota_failover_step(&session->sel, &hooks, from);
+    if (next == SIZE_MAX)
+        return 0;
 
-    session->pool_exhausted = 1;
-    return 0;
+    adopt_pool_account(session, next);
+    return 1;
 }
 
 /* Adopt the preferred pool entry with an in-memory live refresh when needed (D3 rule 1).
@@ -489,11 +521,15 @@ static enum provider_preferred_result adopt_preferred_account(struct codex_auth_
         enum codex_refresh_result refreshed = codex_login_ensure_fresh(&candidate, 0, NULL, NULL);
         if (refreshed == CODEX_REFRESH_TRANSIENT) {
             codex_auth_release(&candidate);
-            char *requested_key = codex_account_cred_pool_key(&session->pool.accounts[index]);
-            free(session->account_pin);
-            session->account_pin = requested_key;
-            session->pin_explicit = 0;
+            char *requested_key = session_pool_key_cb(session, index);
+            pool_state_bind(&session->sel, requested_key, session->sel.current, 0);
+            free(requested_key);
             return PROVIDER_PREFERRED_UNAVAILABLE;
+        }
+        if (refreshed == CODEX_REFRESH_REJECTED) {
+            codex_auth_release(&candidate);
+            session->pool.accounts[index].needs_relogin = 1;
+            return PROVIDER_PREFERRED_MISSING;
         }
         if (refreshed == CODEX_REFRESH_DEAD) {
             codex_auth_release(&candidate);
@@ -505,15 +541,16 @@ static enum provider_preferred_result adopt_preferred_account(struct codex_auth_
     sync_pool_cred(session);
     codex_auth_release(&session->auth);
     session->auth = candidate;
-    session->current_account = index;
-    session->pool.active = index;
+    session->sel.current = index;
     sync_pool_cred(session);
+    session->pool.active = index;
     set_pool_binding(session, index);
     session->account_blocked = 0;
     session->auth_stale = 0;
     session->refresh_transient = 0;
-    session->pool_exhausted = 0;
-    session->rr_hold_once = 1;
+    session->sel.pool_exhausted = 0;
+    session->sel.rr_hold_once = 1;
+    session->relogin_rejected = 0;
     return PROVIDER_PREFERRED_OK;
 }
 
@@ -541,31 +578,31 @@ static void queue_mismatch_notice(struct codex_auth_session *session, size_t ind
                             ? session->pool.accounts[index].email
                             : session->pool.accounts[index].account_id;
     if (multi_match)
-        queue_notice_text(
-            session,
+        pool_state_push_notice(
+            &session->sel,
             xasprintf("codex: session account unavailable — multiple accounts match %s; using %s",
                       match_key, label));
     else
-        queue_notice_text(session,
-                          xasprintf("codex: session account unavailable — using %s", label));
+        pool_state_push_notice(&session->sel,
+                               xasprintf("codex: session account unavailable — using %s", label));
 }
 
 static enum provider_preferred_result fallback_missing_account(struct codex_auth_session *session)
 {
+    struct pool_hooks hooks = session_pool_hooks(session);
     size_t def = store_active_pool_index(session);
-    if (def != SIZE_MAX &&
-        (session->pool.accounts[def].disabled || session->pool.accounts[def].quota_exhausted))
-        def = pool_first_usable_from(session, def);
+    if (def != SIZE_MAX && !session_pool_usable_cb(session, def))
+        def = pool_first_usable_from(&hooks, def);
     if (def == SIZE_MAX)
-        def = pool_first_usable_from(session, 0);
+        def = pool_first_usable_from(&hooks, 0);
     if (def == SIZE_MAX)
         return PROVIDER_PREFERRED_MISSING;
 
     adopt_pool_account(session, def);
     set_pool_binding(session, def);
-    session->rr_hold_once = 1;
+    session->sel.rr_hold_once = 1;
     session->refresh_transient = 0;
-    session->pool_exhausted = 0;
+    session->sel.pool_exhausted = 0;
     queue_mismatch_notice(session, def, NULL, 0);
     return PROVIDER_PREFERRED_MISSING;
 }
@@ -573,8 +610,8 @@ static enum provider_preferred_result fallback_missing_account(struct codex_auth
 static enum provider_preferred_result codex_auth_set_preferred(void *auth, const char *key)
 {
     struct codex_auth_session *session = auth;
-    session->pin_explicit = 0;
-    session->pool_exhausted = 0;
+    session->sel.pin_explicit = 0;
+    session->sel.pool_exhausted = 0;
     session->account_blocked = 0;
     if (session->pool.count == 0)
         load_session_pool(session);
@@ -585,21 +622,18 @@ static enum provider_preferred_result codex_auth_set_preferred(void *auth, const
 
     char *email = NULL;
     char *account_id = NULL;
-    int parsed = codex_account_pool_key_parse(key, &email, &account_id);
+    int parsed = pool_key_decode(key, &email, &account_id);
     if (parsed == 0) {
-        size_t idx = SIZE_MAX;
-        for (size_t i = 0; i < session->pool.count; i++) {
-            char *candidate_key = codex_account_cred_pool_key(&session->pool.accounts[i]);
-            int match = candidate_key && strcmp(candidate_key, key) == 0;
-            free(candidate_key);
-            if (match) {
-                idx = i;
-                break;
-            }
-        }
+        struct pool_target_source source = session_pool_target_source(session);
+        source.id_of = NULL;
+        struct pool_target_result res = {0};
+        pool_target_resolve(&source, key, &res);
+        size_t idx = res.status == POOL_TARGET_OK ? res.index : SIZE_MAX;
+        int usable = res.target_enabled;
+        pool_target_result_free(&res);
         free(email);
         free(account_id);
-        if (idx != SIZE_MAX && !session->pool.accounts[idx].disabled) {
+        if (idx != SIZE_MAX && usable) {
             enum provider_preferred_result rc = adopt_preferred_account(session, idx);
             if (rc != PROVIDER_PREFERRED_MISSING)
                 return rc;
@@ -611,7 +645,7 @@ static enum provider_preferred_result codex_auth_set_preferred(void *auth, const
         size_t matches[session->pool.count ? session->pool.count : 1];
         size_t nmatches = 0;
         for (size_t i = 0; i < session->pool.count; i++) {
-            if (!session->pool.accounts[i].disabled &&
+            if (session_pool_pinnable_cb(session, i) &&
                 strcmp(session->pool.accounts[i].account_id, account_id) == 0)
                 matches[nmatches++] = i;
         }
@@ -640,7 +674,7 @@ static enum provider_preferred_result codex_auth_set_preferred(void *auth, const
                 return rc == PROVIDER_PREFERRED_MISSING ? fallback_missing_account(session) : rc;
             }
             char *bare = xstrdup(account_id);
-            size_t notice_idx = session->current_account;
+            size_t notice_idx = session->sel.current;
             free(email);
             free(account_id);
             queue_mismatch_notice(session, notice_idx, bare, 1);
@@ -659,31 +693,28 @@ static enum provider_preferred_result codex_auth_set_preferred(void *auth, const
 static void codex_auth_begin_user_turn(void *auth)
 {
     struct codex_auth_session *session = auth;
-    if (session->pin_explicit || session->auth.source != CODEX_AUTH_SOURCE_HAX ||
+    session->auth_refreshed_stream = 0;
+    if (session->sel.pin_explicit || session->auth.source != CODEX_AUTH_SOURCE_HAX ||
         session->pool.count == 0)
         return;
     if (codex_rotation_strategy_for(session->config_prefix) != CODEX_ROTATION_ROUND_ROBIN)
         return;
 
-    size_t cur = session->current_account < session->pool.count ? session->current_account
-                                                                : session->pool.active;
-    if (cur >= session->pool.count)
-        cur = 0;
-    if (session->rr_hold_once) {
-        session->rr_hold_once = 0;
-        if (!session->pool.accounts[cur].disabled && !session->pool.accounts[cur].quota_exhausted)
-            return;
-    }
-    size_t next = pool_next_usable(session, cur);
+    struct pool_hooks hooks = session_pool_hooks(session);
+    size_t next = pool_rr_turn_step(&session->sel, &hooks);
     if (next != SIZE_MAX)
         adopt_pool_account(session, next);
 }
+
+static char *relogin_rejected_message(const struct codex_auth_session *session);
 
 static char *codex_auth_error_message(void *auth, long http_status, const char *error_body)
 {
     (void)error_body;
     struct codex_auth_session *session = auth;
-    if (session->pool_exhausted && http_status == 429)
+    if (session->relogin_rejected)
+        return relogin_rejected_message(session);
+    if (session->sel.pool_exhausted && http_status == 429)
         return xstrdup(CODEX_POOL_QUOTA_EXHAUSTED);
     return NULL;
 }
@@ -700,12 +731,12 @@ static void reload_auth_if_stale(struct codex_auth_session *session)
 
     struct codex_auth refreshed;
     enum codex_auth_status status =
-        session->account_pin ? codex_auth_load_account(&refreshed, session->account_pin, NULL)
+        session->sel.pin_key ? codex_auth_load_account(&refreshed, session->sel.pin_key, NULL)
                              : codex_auth_load(&refreshed, NULL);
     /* The store may not hold the pinned account (or there is no store entry at all): the codex
      * CLI's single login can still carry a renewed token for it. Adoption is decided by the
      * identity comparison below, so a CLI login for a different account stays rejected. */
-    if (status != CODEX_AUTH_OK && session->account_pin)
+    if (status != CODEX_AUTH_OK && session->sel.pin_key)
         status = codex_auth_load(&refreshed, NULL);
     if (status != CODEX_AUTH_OK)
         return;
@@ -729,9 +760,9 @@ static void reload_auth_if_stale(struct codex_auth_session *session)
  * starts from the current token. The store itself is kept current by the refresh transaction. */
 static void sync_pool_cred(struct codex_auth_session *session)
 {
-    if (session->current_account == SIZE_MAX || session->current_account >= session->pool.count)
+    if (session->sel.current == SIZE_MAX || session->sel.current >= session->pool.count)
         return;
-    struct codex_account_cred *cred = &session->pool.accounts[session->current_account];
+    struct codex_account_cred *cred = &session->pool.accounts[session->sel.current];
     free(cred->access_token);
     cred->access_token = xstrdup(session->auth.access_token);
     free(cred->refresh_token);
@@ -744,7 +775,7 @@ static void sync_pool_cred(struct codex_auth_session *session)
 static enum codex_auth_status load_pinned_auth(struct codex_auth_session *session,
                                                struct codex_auth *out)
 {
-    return codex_auth_load_account(out, session->account_pin, NULL);
+    return codex_auth_load_account(out, session->sel.pin_key, NULL);
 }
 
 static int codex_auth_prepare(void *auth, int allow_refresh, http_tick_cb tick, void *tick_user)
@@ -756,9 +787,9 @@ static int codex_auth_prepare(void *auth, int allow_refresh, http_tick_cb tick, 
          * account a conversation is sent under takes an explicit /login or /provider action. */
         load_pinned_auth(session, &session->auth);
         session->account_blocked = 0;
-        if (session->auth.access_token && session->account_pin && session->auth.account_id) {
+        if (session->auth.access_token && session->sel.pin_key && session->auth.account_id) {
             char *cur_key = auth_pool_key(&session->auth);
-            int same = cur_key && strcmp(cur_key, session->account_pin) == 0;
+            int same = cur_key && strcmp(cur_key, session->sel.pin_key) == 0;
             free(cur_key);
             if (!same) {
                 codex_auth_release(&session->auth);
@@ -774,8 +805,17 @@ static int codex_auth_prepare(void *auth, int allow_refresh, http_tick_cb tick, 
         /* A failed proactive refresh is not terminal here: the request's own 401 recovery
          * reports it if the stale token really is rejected. */
         if (allow_refresh) {
-            if (codex_login_ensure_fresh(&session->auth, 0, tick, tick_user) == CODEX_REFRESH_FRESH)
+            enum codex_refresh_result fr =
+                codex_login_ensure_fresh(&session->auth, 0, tick, tick_user);
+            if (fr == CODEX_REFRESH_FRESH) {
                 sync_pool_cred(session);
+                session->relogin_rejected = 0;
+            } else if (fr == CODEX_REFRESH_REJECTED) {
+                if (session->sel.current == SIZE_MAX || session->sel.current >= session->pool.count)
+                    sync_current_account(session);
+                if (session->sel.current < session->pool.count)
+                    session->pool.accounts[session->sel.current].needs_relogin = 1;
+            }
         }
     } else {
         reload_auth_if_stale(session);
@@ -822,16 +862,59 @@ static int codex_auth_recover(void *auth, int *retried, http_tick_cb tick, void 
         return 0;
     *retried = 1;
     session->refresh_transient = 0;
+    session->auth_refreshed_stream = 0;
     switch (codex_login_ensure_fresh(&session->auth, 1, tick, tick_user)) {
     case CODEX_REFRESH_FRESH:
         /* 401/403 forces a refresh of the current account only; another account is never
          * adopted in response to an authentication failure. */
         sync_pool_cred(session);
+        session->relogin_rejected = 0;
+        session->auth_refreshed_stream = 1;
         return 1;
     case CODEX_REFRESH_TRANSIENT:
         /* Credentials stay; the next attempt refreshes again. */
         session->refresh_transient = 1;
         return 0;
+    case CODEX_REFRESH_REJECTED: {
+        /* The grant itself is dead, but the account stays in the store (marked needs_relogin).
+         * Hard-pinned sessions keep the pin and fail with an account-specific message;
+         * unpinned sessions retry in the same turn on a healthy pool sibling. */
+        size_t rejected = session->sel.current;
+        char *cur_key = auth_pool_key(&session->auth);
+        if (cur_key) {
+            size_t found = codex_account_pool_index(&session->pool, cur_key);
+            free(cur_key);
+            if (found != SIZE_MAX)
+                rejected = found;
+        }
+        if (rejected < session->pool.count)
+            session->pool.accounts[rejected].needs_relogin = 1;
+
+        if (!session->sel.pin_explicit) {
+            struct pool_hooks hooks = session_pool_hooks(session);
+            size_t next = rejected < session->pool.count ? pool_next_usable(&hooks, rejected)
+                                                         : pool_first_usable_from(&hooks, 0);
+            if (next != SIZE_MAX) {
+                const char *failed_label =
+                    rejected < session->pool.count
+                        ? session_pool_label_cb(session, rejected)
+                        : codex_account_label(session->auth.email, session->auth.account_id);
+                char *failed_owned = xstrdup(failed_label);
+                const char *next_label = session_pool_label_cb(session, next);
+                char *notice = xasprintf("codex: account %s session expired — refresh rejected; "
+                                         "switched to account %s",
+                                         failed_owned, next_label);
+                free(failed_owned);
+                adopt_pool_account(session, next);
+                set_pool_binding(session, next);
+                pool_state_push_notice(&session->sel, notice);
+                return 1;
+            }
+        }
+
+        session->relogin_rejected = 1;
+        return 0;
+    }
     case CODEX_REFRESH_DEAD:
         break;
     }
@@ -851,17 +934,44 @@ static int codex_auth_recover(void *auth, int *retried, http_tick_cb tick, void 
         return 1;
     }
     codex_auth_release(&fallback);
-    if (session->current_account != SIZE_MAX)
-        session->pool.accounts[session->current_account].disabled = 1;
+    if (session->sel.current != SIZE_MAX && session->sel.current < session->pool.count)
+        session->pool.accounts[session->sel.current].disabled = 1;
     codex_auth_release(&session->auth);
     return 0;
+}
+
+static char *relogin_rejected_message(const struct codex_auth_session *session)
+{
+    const char *account_id = session->auth.account_id ? session->auth.account_id : "unknown";
+    char *label = session->auth.email && *session->auth.email
+                      ? xasprintf("%s (%s)", session->auth.email, account_id)
+                      : xstrdup(account_id);
+    char *message =
+        xasprintf("codex: account %s session expired — refresh rejected (login required); run "
+                  "/accounts add to re-login or /accounts unpin to allow another account",
+                  label);
+    free(label);
+    return message;
 }
 
 static char *codex_auth_unauthorized_message(void *auth)
 {
     struct codex_auth_session *session = auth;
-    if (!session->auth.access_token)
-        return xstrdup(session->account_blocked ? CODEX_ACCOUNT_CHANGED : CODEX_NOT_LOGGED_IN);
+    if (session->relogin_rejected)
+        return relogin_rejected_message(session);
+    if (!session->auth.access_token) {
+        if (session->account_blocked)
+            return xstrdup(CODEX_ACCOUNT_CHANGED);
+        json_t *entry = cred_store_get("codex");
+        struct codex_account_pool pool = {0};
+        int has_pool = entry && codex_account_pool_from_entry(entry, &pool) == 0 && pool.count > 0;
+        codex_account_pool_free(&pool);
+        json_decref(entry);
+        /* Never report the whole provider as logged out while pool entries remain. */
+        return xstrdup(has_pool ? "codex pool accounts need re-login — run /accounts list or "
+                                  "/accounts add"
+                                : CODEX_NOT_LOGGED_IN);
+    }
     /* Record a request-level 401 so the next request re-evaluates borrowed credentials. */
     if (session->auth.source == CODEX_AUTH_SOURCE_CODEX_CLI)
         session->auth_stale = 1;
@@ -876,14 +986,7 @@ static void codex_auth_destroy(void *auth)
     struct codex_auth_session *session = auth;
     codex_auth_release(&session->auth);
     codex_account_pool_free(&session->pool);
-    struct rotation_notice_node *node = session->notices_head;
-    while (node) {
-        struct rotation_notice_node *next = node->next;
-        free(node->text);
-        free(node);
-        node = next;
-    }
-    free(session->account_pin);
+    pool_state_free(&session->sel);
     free(session->config_prefix);
     free(session);
 }
@@ -906,7 +1009,13 @@ static char *codex_auth_op_take_notice(void *auth)
 
 static int codex_auth_op_is_hard_pinned(const void *auth)
 {
-    return ((const struct codex_auth_session *)auth)->pin_explicit;
+    return ((const struct codex_auth_session *)auth)->sel.pin_explicit;
+}
+
+static size_t codex_auth_pool_size(const void *auth)
+{
+    const struct codex_auth_session *session = auth;
+    return session ? session->pool.count : 0;
 }
 
 static const struct http_auth_ops CODEX_AUTH_OPS = {
@@ -914,6 +1023,7 @@ static const struct http_auth_ops CODEX_AUTH_OPS = {
     .headers = codex_auth_headers,
     .recover = codex_auth_recover,
     .failover = codex_auth_failover,
+    .pool_size = codex_auth_pool_size,
     .unauthorized_message = codex_auth_unauthorized_message,
     .account_id = codex_auth_op_account_id,
     .pin_account = codex_auth_op_pin_account,
@@ -951,18 +1061,16 @@ int codex_auth_source(const struct provider_def *def, struct http_auth_source *o
 
     struct codex_auth_session *session = xcalloc(1, sizeof(*session));
     session->auth = loaded;
-    session->account_pin = xstrdup(loaded.account_id);
+    pool_state_init(&session->sel, "codex");
+    session->sel.pin_key = xstrdup(loaded.account_id);
     session->config_prefix = def && def->id ? xasprintf("providers.%s", def->id) : NULL;
     session->route_quota_failover =
         codex_route_quota_failover_enabled(def && def->id ? def->id : "codex");
-    session->rr_hold_once = 1;
+    session->sel.rr_hold_once = 1;
     load_session_pool(session);
     sync_current_account(session);
-    if (session->current_account < session->pool.count) {
-        free(session->account_pin);
-        session->account_pin =
-            codex_account_cred_pool_key(&session->pool.accounts[session->current_account]);
-    }
+    if (session->sel.current < session->pool.count)
+        set_pool_binding(session, session->sel.current);
     out->ops = &CODEX_AUTH_OPS;
     out->state = session;
     return 0;
@@ -972,76 +1080,71 @@ void codex_auth_session_reload(struct codex_auth_session *session)
 {
     codex_auth_release(&session->auth);
     codex_auth_load(&session->auth, NULL);
-    free(session->account_pin);
-    session->account_pin = xstrdup(session->auth.account_id);
-    session->pin_explicit = 0;
+    session->sel.pin_explicit = 0;
     session->account_blocked = 0;
     session->auth_stale = 0;
-    session->pool_exhausted = 0;
-    session->rr_hold_once = 1;
+    session->sel.pool_exhausted = 0;
+    session->relogin_rejected = 0;
+    session->auth_refreshed_stream = 0;
+    session->sel.rr_hold_once = 1;
     load_session_pool(session);
     sync_current_account(session);
-    if (session->current_account < session->pool.count) {
-        free(session->account_pin);
-        session->account_pin =
-            codex_account_cred_pool_key(&session->pool.accounts[session->current_account]);
+    if (session->sel.current < session->pool.count)
+        set_pool_binding(session, session->sel.current);
+    else {
+        char *key = auth_pool_key(&session->auth);
+        pool_state_bind(&session->sel, key, session->sel.current, 0);
+        free(key);
     }
 }
 
 int codex_auth_session_pin(struct codex_auth_session *session, const char *account_id)
 {
+    struct pool_hooks hooks = session_pool_hooks(session);
     if (!account_id || !*account_id) {
-        /* /accounts unpin: clear hard pin without disabling pool entries and bind account_pin
+        /* /accounts unpin: clear hard pin without disabling pool entries and bind pin_key
          * to the currently serving pool key. */
-        session->pin_explicit = 0;
-        session->rr_hold_once = 0;
-        size_t cur = session->current_account;
-        if (cur < session->pool.count)
-            set_pool_binding(session, cur);
-        else {
-            char *key = auth_pool_key(&session->auth);
-            free(session->account_pin);
-            session->account_pin = key;
-        }
+        session->relogin_rejected = 0;
+        char *fallback = auth_pool_key(&session->auth);
+        pool_state_unpin(&session->sel, &hooks, fallback, 0);
+        free(fallback);
         return 0;
     }
 
     if (session->pool.count == 0)
         load_session_pool(session);
-    size_t index = pool_index_of(session, account_id);
+    struct pool_target_source source = session_pool_target_source(session);
+    source.id_of = session_pool_id_cb;
+    struct pool_target_result res = {0};
+    pool_target_resolve(&source, account_id, &res);
+    size_t index = res.status == POOL_TARGET_OK ? res.index : SIZE_MAX;
+    int pinnable = res.target_enabled;
+    pool_target_result_free(&res);
     /* Reject before mutating any session state: a failed pin must leave the live binding,
      * credentials, pin flags and account_blocked untouched. */
-    if (index == SIZE_MAX || session->pool.accounts[index].disabled)
+    if (index == SIZE_MAX || !pinnable)
         return -1;
 
-    set_pool_binding(session, index);
-    session->pin_explicit = 1;
-    session->pool_exhausted = 0;
     adopt_pool_account(session, index);
+    char *key = session_pool_key_cb(session, index);
+    pool_state_bind(&session->sel, key, index, 1);
+    free(key);
     return 0;
 }
 
 int codex_auth_session_is_pinned(const struct codex_auth_session *session)
 {
-    return session->pin_explicit;
+    return session->sel.pin_explicit;
 }
 
 const char *codex_auth_session_account_id(const struct codex_auth_session *session)
 {
-    return session->account_pin;
+    return session->sel.pin_key;
 }
 
 char *codex_auth_session_take_rotation_notice(struct codex_auth_session *session)
 {
-    if (!session || !session->notices_head)
-        return NULL;
-    struct rotation_notice_node *node = session->notices_head;
-    session->notices_head = node->next;
-    if (!session->notices_head)
-        session->notices_tail = NULL;
-    char *notice = node->text;
-    free(node);
-    return notice;
+    return session ? pool_state_take_notice(&session->sel) : NULL;
 }
 
 size_t codex_auth_session_pool_count(const struct codex_auth_session *session)
@@ -1059,7 +1162,7 @@ const char *codex_auth_session_pool_label(const struct codex_auth_session *sessi
 
 size_t codex_auth_session_pool_current(const struct codex_auth_session *session)
 {
-    return session->current_account;
+    return session->sel.current;
 }
 
 int codex_auth_session_expiring(const struct codex_auth_session *session, long margin_s)

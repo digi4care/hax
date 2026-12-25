@@ -286,34 +286,35 @@ const char *provider_stable_id(const struct provider *provider);
 
 static inline const char *provider_account_id(const struct provider *provider)
 {
-    return provider->account_id ? provider->account_id(provider) : NULL;
+    return provider && provider->account_id ? provider->account_id(provider) : NULL;
 }
 
 static inline int provider_pin_account(struct provider *provider, const char *account_id)
 {
-    return provider->pin_account ? provider->pin_account(provider, account_id) : -1;
+    return provider && provider->pin_account ? provider->pin_account(provider, account_id) : -1;
 }
 
 static inline char *provider_take_notice(struct provider *provider)
 {
-    return provider->take_notice ? provider->take_notice(provider) : NULL;
+    return provider && provider->take_notice ? provider->take_notice(provider) : NULL;
 }
 
 static inline int provider_is_hard_pinned(const struct provider *provider)
 {
-    return provider->is_hard_pinned ? provider->is_hard_pinned(provider) : 0;
+    return provider && provider->is_hard_pinned ? provider->is_hard_pinned(provider) : 0;
 }
 
 static inline enum provider_preferred_result
 provider_set_preferred_account(struct provider *provider, const char *account_id)
 {
-    return provider->set_preferred_account ? provider->set_preferred_account(provider, account_id)
-                                           : PROVIDER_PREFERRED_OK;
+    return provider && provider->set_preferred_account
+               ? provider->set_preferred_account(provider, account_id)
+               : PROVIDER_PREFERRED_OK;
 }
 
 static inline void provider_begin_user_turn(struct provider *provider)
 {
-    if (provider->begin_user_turn)
+    if (provider && provider->begin_user_turn)
         provider->begin_user_turn(provider);
 }
 

@@ -814,6 +814,32 @@ static void test_hint_shows_argument_placeholder(void)
     expect_hint("/effort", " [level]");
 }
 
+static void test_accounts_slash_spec_hint_and_dispatch(void)
+{
+    setenv("XDG_STATE_HOME", t_tempdir(), 1);
+    expect_hint("/accounts", " [list|add|remove <account>|pin <account>|unpin]");
+    expect_hint("/accounts pin ", "<account>");
+    expect_hint("/accounts remove ", "<account>");
+    expect_hint("/accounts unpin ", NULL);
+    expect_hint("/accounts list ", NULL);
+    expect_hint("/accounts pin extra ", NULL);
+
+    struct render_ctx r = {0};
+    r.disp.committed_newlines = 1;
+    struct agent_state state = {.ops = &OPS, .render = &r};
+    struct dispatch_call c = {.line = "/accounts bogus-verb", .state = &state};
+    char *out = t_capture_stdout(do_dispatch, &c);
+    EXPECT(c.result == SLASH_HANDLED);
+    EXPECT(strstr(out, "unknown /accounts action 'bogus-verb'") != NULL);
+    free(out);
+
+    c.line = "/accounts pin";
+    out = t_capture_stdout(do_dispatch, &c);
+    EXPECT(c.result == SLASH_HANDLED);
+    EXPECT(strstr(out, "/accounts pin needs an account") != NULL);
+    free(out);
+}
+
 static void test_hint_shows_later_argument_placeholder(void)
 {
     expect_hint("/preset-save review ", "[tint]");
@@ -886,6 +912,7 @@ int main(void)
     test_complete_login_arguments();
     test_completer_matches_word_at_cursor();
     test_hint_shows_argument_placeholder();
+    test_accounts_slash_spec_hint_and_dispatch();
     test_hint_shows_later_argument_placeholder();
     test_hint_stays_quiet_otherwise();
     test_hint_ignores_non_commands();

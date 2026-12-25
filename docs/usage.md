@@ -115,9 +115,10 @@ Type `/help` for the authoritative live list.
 | `/copy` | Copy the latest assistant response. |
 | `/tasks [kill <id>... \| kill all]` | List or stop background tasks. |
 | `/session` | Show the session's selection and usage totals. |
-| `/usage` | Query provider account/subscription usage when supported. |
-| `/login [provider]` | Log in to a provider account with a hax-managed token (ChatGPT/codex). |
-| `/logout [provider]` | Revoke and remove a hax-managed login. |
+| `/accounts [action]` | List or manage accounts in the current route's pool: `list`, `add`, `remove`, `pin`, `unpin`. |
+| `/usage` | Query provider usage when supported; on Codex, queries the session's serving credential. |
+| `/login [provider]` | Log in to a provider account (ChatGPT/codex); adds the account to the Codex pool. |
+| `/logout [provider]` | Revoke and remove a hax-managed login's active account (`codex`); siblings stay. |
 | `/help` | List commands and keyboard shortcuts. |
 
 Without an argument, `/provider`, `/model`, and `/effort` open pickers, and the provider and model
@@ -129,6 +130,77 @@ picker once.
 
 Prefer `/fork` when trying an alternative: the original session stays intact. `/undo` has no redo;
 the removed user turns still count toward the session's usage totals.
+
+### Account pools
+
+`/accounts` manages the credential pool of the current provider route — the Codex ChatGPT pool,
+an `api_key_pool_env` key pool, or a custom store-backed pool. With no provider started yet it
+uses the configured `provider` route. It never switches to another route or falls back to the
+Codex pool when the current route has no pool. Typing `/accounts` with no argument is the same as
+`/accounts list`.
+
+- `/accounts list` prints one line per account. Codex rows show `email (account_id)` (or just
+  `account_id` when no email is stored) followed by markers in this order: `active` for the store
+  default (`active_account_id` in `auth.json`), `current` for the account bound to the running
+  session (the credential serving it in normal operation), `pinned` after `current` when a hard
+  pin is active, and `needs re-login` when a stored login expired or was rejected. Custom store
+  pools label each row by its email (else `account_id`) and append `active`, `current`, `pinned`,
+  `needs-relogin` (hyphenated here), and `disabled`. Environment pools print the environment
+  variable name (never its secret value), append `current` on the selected variable and `pinned`
+  after it when hard-pinned, and end with a line showing the active `accounts.strategy` value
+  (`failover` or `round-robin`). Codex lists print that strategy line too; custom store lists do
+  not. Tab completion after `pin` or `remove` offers variable names for environment pools and
+  canonical pool keys for Codex and store pools.
+- `/accounts add` on the `codex` route runs the same ChatGPT login flow as `/login codex`
+  (choosing browser or device-code sign-in, or device flow when not on a terminal) and adds the
+  signed-in account to the pool. Signing in again as an account already in the pool updates its
+  tokens in place instead of adding a duplicate row, clears any `needs_relogin` mark, and makes
+  that account the store default. It also reloads the live Codex login (or starts Codex when no
+  provider is selected); reloading replaces a hard pin with that default. On an environment pool
+  or a custom store pool `/accounts add` never opens a browser and never writes `auth.json`: it
+  prints guidance to set a new environment variable, add its name to
+  `providers.<id>.api_key_pool_env`, and restart hax (custom store pools print this same guidance
+  rather than adding store rows). On a route with no pool it explains that only `codex` has an
+  account login flow and how to configure `api_key_pool_env`.
+- `/accounts pin <account>` hard-pins one enabled account in the current route's pool for this
+  process. On Codex and custom store pools `<account>` can be the full canonical pool key, a
+  unique email, or a unique raw account id. Target lookup tries the full pool key first, then the
+  email label, then the raw id. A target matching more than one account is rejected with the
+  candidate pool keys listed, and nothing changes. Environment pools require the exact
+  environment variable name. Accounts marked `needs_relogin` or `disabled` cannot be pinned, and
+  Codex pinning requires the `codex` provider to be selected (run `/provider codex` first). A
+  hard pin blocks both round-robin rotation and quota failover, and is never saved or restored
+  as a hard pin across restarts or session resumes. `/accounts unpin` releases the hard pin and
+  leaves the session on a preferred (unpinned) account binding.
+- `/accounts remove <account>` on the Codex pool or a custom store pool removes only that one
+  account (even one marked `needs-relogin` or `disabled`). Ambiguous targets are rejected with
+  candidates and change nothing. If the removed account was the store default, another remaining
+  account becomes the default; removing the last account deletes that provider's entry from
+  `auth.json`. Removing the account that was hard-pinned or reloading the attached pool clears
+  the hard pin rather than moving it silently. On the Codex pool, `/accounts remove` also asks
+  the server to revoke that account's refresh token on a best-effort basis: local removal works
+  offline, and if revocation fails hax notes that the token will expire on its own. On custom
+  store pools removal is local only — it never contacts a revocation endpoint and never touches
+  other providers' entries in `auth.json`. On an `api_key_pool_env` pool, `/accounts remove`
+  refuses to remove the entry: it does not unset environment variables or edit `auth.json`, so
+  remove the name from `providers.<id>.api_key_pool_env` in your config and restart hax instead.
+- `/logout` or `/logout codex` signs out of hax's ChatGPT-managed login (`/logout` without a
+  name shows a confirmation picker when a login exists, and `/logout` only manages `codex`).
+  It revokes and removes only the pool's `active` store-default account — which can differ from
+  an account temporarily serving the session after failover — and promotes another remaining
+  account to `active`. It deletes the `codex` entry from `auth.json` only when that was the last
+  account. Like `/accounts remove` on Codex, server-side revocation is best-effort and local
+  removal still succeeds offline. Passing `--all` anywhere, as in `/logout --all` or
+  `/logout codex --all`, is rejected with
+  `--all is not supported by /logout; use /accounts remove <account> to remove a specific
+  account`.
+
+On Codex, `/usage` prepares the credential currently serving the session (refreshing its token
+first when needed) and reports its subscription windows, labeled with that credential's email
+when known and its account id otherwise — even when a preferred account, pin, or failover has
+moved serving away from the store's `active` default. See [providers.md](./providers.md#codex) for
+how Codex refreshes and rotates credentials, and
+[configuration.md](./configuration.md#credential-pools) for pool settings.
 
 ## Keyboard shortcuts
 
@@ -236,6 +308,13 @@ hax --resume=ID --preset=review
 
 The new selection is recorded in the resumed session. If its old provider or preset is unavailable,
 hax reports the problem rather than silently choosing another backend.
+
+When the session recorded an account, resuming prefers that account without hard-pinning it: the
+account is tried first and can still fail over on eligible quota exhaustion. A missing or unusable
+saved account falls back with a notice on Codex pools, while a temporarily unreachable saved login
+stops the resume with a retry-later error instead of silently adopting a sibling. A hard
+`/accounts pin` is runtime-only and is never restored as a hard pin by resuming. The exact field
+and per-pool rules are described in [sessions.md](./sessions.md).
 
 `--no-session` (or `no_session`) prevents new session and prompt-history writes. It does not hide
 existing sessions or disable prompt recall.

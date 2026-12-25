@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <errno.h>
 #include <jansson.h>
+#include <jansson_config.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>

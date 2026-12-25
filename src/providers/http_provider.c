@@ -1,15 +1,19 @@
 /* SPDX-License-Identifier: MIT */
 #include "providers/http_provider.h"
 
+#include <errno.h>
 #include <fnmatch.h>
 #include <jansson.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 
 #include "catalog.h"
 #include "config.h"
+#include "cred_store.h"
 #include "diag.h"
 #include "effort.h"
 #include "item.h"
@@ -17,16 +21,20 @@
 #include "provider.h"
 #include "trace.h"
 #include "xalloc.h"
+#include "providers/account_pool.h"
 #include "providers/anthropic_body.h"
 #include "providers/anthropic_models.h"
 #include "providers/chat_body.h"
+#include "providers/codex.h"
 #include "providers/codex_accounts.h"
+#include "providers/codex_auth.h"
 #include "providers/openai_models.h"
 #include "providers/provider_config.h"
 #include "providers/registry.h"
 #include "providers/responses_body.h"
 #include "providers/stream_retry.h"
 #include "providers/wire.h"
+#include "system/fs.h"
 #include "text/placeholder.h"
 #include "text/url.h"
 #include "transport/api_error.h"
@@ -94,6 +102,8 @@ struct http_provider {
     json_t *extra_body;
     char **overflow_phrases;      /* NULL-terminated, or NULL */
     struct http_auth_source auth; /* zeroed ops: the api_key authenticates requests */
+    enum http_provider_pool_kind pool_kind;
+    char *quota_marker_header; /* owned route accounts.quota_header; NULL when unset */
     /* A probe skipped on stale credentials, relaunched after the next authenticated stream. */
     int probe_deferred;
     char *default_model;
@@ -411,9 +421,91 @@ static void http_provider_begin_user_turn(struct provider *provider)
         auth->ops->begin_user_turn(auth->state);
 }
 
+enum route_storage_mode {
+    ROUTE_STORAGE_UNSET = 0,
+    ROUTE_STORAGE_ENV,
+    ROUTE_STORAGE_CRED_STORE,
+    ROUTE_STORAGE_INVALID,
+};
+
+/* Route accounts.<leaf> overrides global accounts.<leaf> when present; nested JSON leaves and
+ * flat dotted keys resolve identically through config_json_node/config_str. Returned pointer is
+ * borrowed from the config cache and must not outlive config mutations. */
+static const char *route_accounts_raw(const char *prefix, const char *leaf)
+{
+    char *route_key = xasprintf("%s.accounts.%s", prefix, leaf);
+    const char *value = NULL;
+    if (config_json_node(route_key) || (config_str(route_key) && *config_str(route_key)))
+        value = config_str(route_key);
+    free(route_key);
+    if (!value) {
+        char *global_key = xasprintf("accounts.%s", leaf);
+        value = config_str(global_key);
+        free(global_key);
+    }
+    return value;
+}
+
+/* Strict provider boolean parse: 1/0 on valid (including JSON bools rendered "1"/"0"),
+ * -1 on invalid non-empty text. */
+static int parse_strict_bool_local(const char *raw)
+{
+    if (!raw || !*raw)
+        return 0;
+    if (strcmp(raw, "1") == 0 || strcasecmp(raw, "true") == 0 || strcasecmp(raw, "yes") == 0 ||
+        strcasecmp(raw, "on") == 0)
+        return 1;
+    if (strcmp(raw, "0") == 0 || strcasecmp(raw, "false") == 0 || strcasecmp(raw, "no") == 0 ||
+        strcasecmp(raw, "off") == 0)
+        return 0;
+    return -1;
+}
+
+static int quota_header_name_valid(const char *name)
+{
+    if (!name || !*name)
+        return 0;
+    for (const char *p = name; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch <= 32 || ch == 127 || ch == ':')
+            return 0;
+    }
+    return 1;
+}
+
+static enum route_storage_mode resolve_route_storage(const char *prefix)
+{
+    const char *raw = route_accounts_raw(prefix, "storage");
+    if (!raw || !*raw)
+        return ROUTE_STORAGE_UNSET;
+    if (strcmp(raw, "cred_store") == 0)
+        return ROUTE_STORAGE_CRED_STORE;
+    if (strcmp(raw, "env") == 0)
+        return ROUTE_STORAGE_ENV;
+    return ROUTE_STORAGE_INVALID;
+}
+
+struct pool_quota_policy {
+    int enabled;
+    const struct pool_classifier_profile *profile;
+    char *quota_header;     /* owned accounts.quota_header, or NULL */
+    char *effective_header; /* owned header name for classifier match */
+    struct pool_header_marker
+        *markers; /* .header borrows quota_header, .value borrows marker_tokens */
+    size_t nmarkers;
+    char **marker_tokens;
+    char **error_codes;
+};
+
+static void quota_policy_free(struct pool_quota_policy *policy);
+static void resolve_quota_policy(const char *prefix, const char *route_id,
+                                 struct pool_quota_policy *policy);
+static int quota_policy_match(const struct pool_quota_policy *policy,
+                              const struct http_quota_evidence *evidence);
+
 /* Static API-key pool (providers.<id>.api_key_pool_env): pool keys are environment variable
- * NAMES, never secret values. Selection moves only via pin/preferred or per-user-turn
- * round-robin — never via quota failover or token recovery. */
+ * NAMES, never secret values. Selection moves via pin/preferred, per-user-turn round-robin, or
+ * opt-in credential-quota failover; env values are never modified or deleted. */
 struct key_pool {
     char **env_names;
     size_t count;
@@ -424,7 +516,10 @@ struct key_pool {
     char *preferred_env; /* owned preferred env var name, or NULL */
     enum codex_rotation_strategy strategy;
     int messages_scheme;
-    const char *version; /* borrowed provider->version, for anthropic-version */
+    const char *version;      /* borrowed provider->version, for anthropic-version */
+    unsigned char *exhausted; /* per-index in-memory quota_exhausted flags (count bytes) */
+    struct pool_state st;     /* route_label drives notice and summary prefixes */
+    struct pool_quota_policy quota;
 };
 
 static const char *key_pool_env_value(const struct key_pool *pool, size_t i)
@@ -515,14 +610,86 @@ static int key_pool_recover(void *auth, int *retried, http_tick_cb tick, void *t
     return 0;
 }
 
+static size_t key_pool_hooks_count(void *ctx)
+{
+    return ((struct key_pool *)ctx)->count;
+}
+
+static int key_pool_hooks_usable(void *ctx, size_t index)
+{
+    struct key_pool *pool = ctx;
+    return index < pool->count && !pool->exhausted[index] &&
+           key_pool_env_value(pool, index) != NULL;
+}
+
+static void key_pool_hooks_mark_exhausted(void *ctx, size_t index)
+{
+    struct key_pool *pool = ctx;
+    if (index < pool->count)
+        pool->exhausted[index] = 1;
+}
+
+static const char *key_pool_hooks_label(void *ctx, size_t index)
+{
+    struct key_pool *pool = ctx;
+    return index < pool->count ? pool->env_names[index] : NULL;
+}
+
+static char *key_pool_hooks_key(void *ctx, size_t index)
+{
+    const char *label = key_pool_hooks_label(ctx, index);
+    return label ? xstrdup(label) : NULL;
+}
+
+static const struct pool_hooks KEY_POOL_POOL_HOOKS = {
+    .count = key_pool_hooks_count,
+    .is_usable = key_pool_hooks_usable,
+    .key_at = key_pool_hooks_key,
+    .label_at = key_pool_hooks_label,
+    .mark_quota_exhausted = key_pool_hooks_mark_exhausted,
+};
+
 static int key_pool_failover(void *auth, const struct http_quota_evidence *evidence,
                              http_tick_cb tick, void *tick_user)
 {
-    (void)auth;
-    (void)evidence;
     (void)tick;
     (void)tick_user;
-    return 0;
+    struct key_pool *pool = auth;
+    if (!pool->quota.enabled || pool->pin_env)
+        return 0;
+    if (!quota_policy_match(&pool->quota, evidence))
+        return 0;
+
+    struct pool_hooks hooks = KEY_POOL_POOL_HOOKS;
+    hooks.ctx = pool;
+    size_t from = pool->current < pool->count ? pool->current : 0;
+    size_t next = pool_quota_failover_step(&pool->st, &hooks, from);
+    if (next == SIZE_MAX)
+        return 0;
+    pool->current = next;
+    pool->rr_cursor = pool->count ? (next + 1) % pool->count : 0;
+    return 1;
+}
+
+static size_t key_pool_pool_size(const void *auth)
+{
+    return auth ? ((const struct key_pool *)auth)->count : 0;
+}
+
+static char *key_pool_take_notice(void *auth)
+{
+    return pool_state_take_notice(&((struct key_pool *)auth)->st);
+}
+
+static char *key_pool_error_message(void *auth, long http_status, const char *error_body)
+{
+    (void)error_body;
+    struct key_pool *pool = auth;
+    if (http_status == 429 && pool->st.pool_exhausted)
+        return xasprintf("%s: all pool accounts are quota-exhausted or unavailable — retry later "
+                         "or run /accounts",
+                         pool->st.route_label);
+    return NULL;
 }
 
 static char *key_pool_unavailable_message(void *auth)
@@ -543,9 +710,15 @@ static const char *key_pool_account_id(const void *auth)
 static int key_pool_pin_account(void *auth, const char *account_id)
 {
     struct key_pool *pool = auth;
+    pool->st.pool_exhausted = 0;
     if (!account_id) {
-        free(pool->pin_env);
-        pool->pin_env = NULL;
+        if (pool->pin_env) {
+            free(pool->pin_env);
+            pool->pin_env = NULL;
+            pool->rr_cursor =
+                (pool->count && pool->current != SIZE_MAX) ? (pool->current + 1) % pool->count : 0;
+            pool->rr_started = 0;
+        }
         return 0;
     }
     size_t idx = key_pool_index_of(pool, account_id);
@@ -565,6 +738,7 @@ static int key_pool_is_hard_pinned(const void *auth)
 static enum provider_preferred_result key_pool_set_preferred(void *auth, const char *account_id)
 {
     struct key_pool *pool = auth;
+    pool->st.pool_exhausted = 0;
     if (!account_id) {
         free(pool->preferred_env);
         pool->preferred_env = NULL;
@@ -575,14 +749,18 @@ static enum provider_preferred_result key_pool_set_preferred(void *auth, const c
         return PROVIDER_PREFERRED_MISSING;
     free(pool->preferred_env);
     pool->preferred_env = xstrdup(account_id);
-    if (!pool->pin_env && key_pool_env_value(pool, idx))
+    if (!pool->pin_env && key_pool_env_value(pool, idx)) {
         pool->current = idx;
+        pool->rr_cursor = pool->count ? (idx + 1) % pool->count : 0;
+        pool->rr_started = 0;
+    }
     return PROVIDER_PREFERRED_OK;
 }
 
 static void key_pool_begin_user_turn(void *auth)
 {
     struct key_pool *pool = auth;
+    pool->st.pool_exhausted = 0;
     if (pool->strategy != CODEX_ROTATION_ROUND_ROBIN || pool->pin_env || pool->count == 0)
         return;
     if (!pool->rr_started) {
@@ -595,7 +773,7 @@ static void key_pool_begin_user_turn(void *auth)
     }
     for (size_t step = 0; step < pool->count; step++) {
         size_t idx = (pool->rr_cursor + step) % pool->count;
-        if (key_pool_env_value(pool, idx)) {
+        if (!pool->exhausted[idx] && key_pool_env_value(pool, idx)) {
             pool->current = idx;
             pool->rr_cursor = (idx + 1) % pool->count;
             return;
@@ -613,6 +791,9 @@ static void key_pool_destroy(void *auth)
     free(pool->env_names);
     free(pool->pin_env);
     free(pool->preferred_env);
+    free(pool->exhausted);
+    pool_state_free(&pool->st);
+    quota_policy_free(&pool->quota);
     free(pool);
 }
 
@@ -625,9 +806,12 @@ static const struct http_auth_ops KEY_POOL_OPS = {
      * unauthorized_message NULL so 401s use standard format_api_error formatting. */
     .account_id = key_pool_account_id,
     .pin_account = key_pool_pin_account,
+    .take_notice = key_pool_take_notice,
+    .pool_size = key_pool_pool_size,
     .is_hard_pinned = key_pool_is_hard_pinned,
     .set_preferred = key_pool_set_preferred,
     .begin_user_turn = key_pool_begin_user_turn,
+    .error_message = key_pool_error_message,
     .destroy = key_pool_destroy,
 };
 
@@ -663,7 +847,104 @@ static size_t parse_env_name_list(const char *raw, char ***names_out)
     return count;
 }
 
-static struct http_auth_source key_pool_auth_source(const char *prefix, int messages_scheme)
+static int pool_policy_error_codes_present(char *const *codes)
+{
+    return codes && codes[0] != NULL;
+}
+
+static void quota_policy_free(struct pool_quota_policy *policy)
+{
+    if (!policy)
+        return;
+    free(policy->quota_header);
+    free(policy->effective_header);
+    free(policy->markers);
+    for (char **p = policy->marker_tokens; p && *p; p++)
+        free(*p);
+    free(policy->marker_tokens);
+    for (char **p = policy->error_codes; p && *p; p++)
+        free(*p);
+    free(policy->error_codes);
+    memset(policy, 0, sizeof(*policy));
+}
+
+/* Precedence: a valid named profile governs over custom allow-lists when both are configured.
+ * Fail-closed: quota_failover must resolve true and at least one valid source must exist. */
+static void resolve_quota_policy(const char *prefix, const char *route_id,
+                                 struct pool_quota_policy *policy)
+{
+    memset(policy, 0, sizeof(*policy));
+    const char *failover_raw = route_accounts_raw(prefix, "quota_failover");
+    int failover = parse_strict_bool_local(failover_raw);
+    if (failover < 0) {
+        hax_warn("provider '%s': invalid accounts.quota_failover value '%s' — expected boolean",
+                 route_id, failover_raw);
+        failover = 0;
+    }
+
+    const char *classifier_name = route_accounts_raw(prefix, "classifier");
+    int unknown_profile = 0;
+    if (classifier_name && *classifier_name) {
+        policy->profile = pool_classifier_find(classifier_name);
+        if (!policy->profile) {
+            hax_warn("provider '%s': unknown accounts.classifier '%s' — quota failover disabled",
+                     route_id, classifier_name);
+            unknown_profile = 1;
+        }
+    }
+
+    const char *header_raw = route_accounts_raw(prefix, "quota_header");
+    if (header_raw && *header_raw) {
+        if (quota_header_name_valid(header_raw)) {
+            policy->quota_header = xstrdup(header_raw);
+        } else {
+            hax_warn("provider '%s': invalid accounts.quota_header name '%s' — ignored", route_id,
+                     header_raw);
+        }
+    }
+
+    policy->nmarkers =
+        parse_env_name_list(route_accounts_raw(prefix, "quota_markers"), &policy->marker_tokens);
+    policy->markers = xcalloc(policy->nmarkers ? policy->nmarkers : 1, sizeof(*policy->markers));
+    for (size_t i = 0; i < policy->nmarkers; i++) {
+        policy->markers[i].header = policy->quota_header;
+        policy->markers[i].value = policy->marker_tokens[i];
+    }
+
+    size_t nerrors =
+        parse_env_name_list(route_accounts_raw(prefix, "quota_error_codes"), &policy->error_codes);
+    if (nerrors == 0)
+        policy->error_codes = NULL;
+
+    int has_source = policy->profile != NULL ||
+                     (policy->nmarkers > 0 && policy->quota_header != NULL) ||
+                     pool_policy_error_codes_present(policy->error_codes);
+    policy->enabled = failover == 1 && !unknown_profile && has_source;
+    if (failover == 1 && !unknown_profile && !has_source)
+        hax_warn("provider '%s': accounts.quota_failover is true without a valid classifier or "
+                 "quota markers/error codes — quota failover disabled",
+                 route_id);
+
+    policy->effective_header =
+        xstrdup(policy->quota_header &&
+                        strcasecmp(policy->quota_header, "x-codex-rate-limit-reached-type") != 0
+                    ? policy->quota_header
+                    : "x-codex-rate-limit-reached-type");
+}
+
+static int quota_policy_match(const struct pool_quota_policy *policy,
+                              const struct http_quota_evidence *evidence)
+{
+    if (!policy->enabled)
+        return 0;
+    if (policy->profile)
+        return pool_classifier_match(policy->profile, policy->effective_header, evidence);
+    return pool_allowlist_quota_match(policy->quota_header, policy->markers, policy->nmarkers,
+                                      (const char *const *)policy->error_codes, evidence);
+}
+
+static struct http_auth_source key_pool_auth_source(const char *prefix, const char *route_id,
+                                                    int messages_scheme)
 {
     struct http_auth_source source = {0};
     const char *raw = config_scoped_str(prefix, "api_key_pool_env");
@@ -681,11 +962,583 @@ static struct http_auth_source key_pool_auth_source(const char *prefix, int mess
     pool->current = SIZE_MAX;
     pool->strategy = codex_rotation_strategy_for(prefix);
     pool->messages_scheme = messages_scheme;
+    pool->exhausted = xcalloc(count, sizeof(*pool->exhausted));
+    pool_state_init(&pool->st, route_id);
+    resolve_quota_policy(prefix, route_id, &pool->quota);
     pool->current = key_pool_initial_index(pool);
     pool->rr_cursor = pool->current != SIZE_MAX ? (pool->current + 1) % pool->count : 0;
     source.ops = &KEY_POOL_OPS;
     source.state = pool;
     return source;
+}
+
+struct store_pool_row {
+    json_t *json;            /* owned reference; never mutated by selection or failover */
+    char *key;               /* owned canonical pool key */
+    char *label;             /* owned notice label (email else raw id) */
+    char *id;                /* owned raw account_id */
+    unsigned char exhausted; /* in-memory quota_exhausted mark, never written to cred_store */
+};
+
+struct store_pool {
+    char *store_key; /* canonical route id used as the cred_store key */
+    char *active_id; /* owned active_account_id from last load */
+    struct store_pool_row *rows;
+    size_t count;
+    size_t current; /* serving row index, or SIZE_MAX when none selected */
+    int messages_scheme;
+    const char *version; /* borrowed provider->version */
+    enum codex_rotation_strategy strategy;
+    struct pool_state st;
+    struct pool_quota_policy quota;
+};
+
+static const char *store_row_token(const struct store_pool_row *row)
+{
+    const char *token = json_string_value(json_object_get(row->json, "access_token"));
+    return token && *token ? token : NULL;
+}
+
+static int store_row_enabled(const struct store_pool_row *row)
+{
+    return pool_account_is_enabled_json(row->json);
+}
+
+static char *store_row_pool_key(const json_t *item)
+{
+    const char *id = pool_account_id_json(item);
+    if (!id || !*id)
+        return NULL;
+    char *email = pool_account_email_json(item);
+    char *key = pool_key_encode(email ? email : "", id);
+    free(email);
+    return key;
+}
+
+static void store_pool_rows_free(struct store_pool_row *rows, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        json_decref(rows[i].json);
+        free(rows[i].key);
+        free(rows[i].label);
+        free(rows[i].id);
+    }
+    free(rows);
+}
+
+static size_t store_pool_parse_rows(json_t *entry, struct store_pool_row **rows_out,
+                                    size_t *count_out, char **active_out)
+{
+    *rows_out = NULL;
+    *count_out = 0;
+    *active_out = NULL;
+    if (!entry || !json_is_object(entry))
+        return 0;
+
+    const char *active = json_string_value(json_object_get(entry, "active_account_id"));
+    if (active && *active)
+        *active_out = xstrdup(active);
+
+    json_t *accounts = json_object_get(entry, "accounts");
+    if (!json_is_array(accounts))
+        return 0;
+
+    struct store_pool_row *rows = NULL;
+    size_t count = 0;
+    size_t index;
+    json_t *item;
+    json_array_foreach(accounts, index, item)
+    {
+        if (!json_is_object(item))
+            continue;
+        char *key = store_row_pool_key(item);
+        if (!key)
+            continue;
+        rows = xrealloc(rows, (count + 1) * sizeof(*rows));
+        struct store_pool_row *row = &rows[count++];
+        row->json = item;
+        json_incref(item);
+        row->key = key;
+        row->label = pool_account_label_json(item);
+        if (!row->label)
+            row->label = xstrdup(key);
+        row->id = xstrdup(pool_account_id_json(item));
+        row->exhausted = 0;
+    }
+    *rows_out = rows;
+    *count_out = count;
+    return count;
+}
+
+static size_t store_pool_index_in_rows(const struct store_pool_row *rows, size_t count,
+                                       const char *key)
+{
+    if (!key)
+        return SIZE_MAX;
+    for (size_t i = 0; i < count; i++)
+        if (strcmp(rows[i].key, key) == 0)
+            return i;
+    return SIZE_MAX;
+}
+
+static size_t store_pool_index_of_key(const struct store_pool *pool, const char *key)
+{
+    return store_pool_index_in_rows(pool->rows, pool->count, key);
+}
+
+static size_t store_pool_initial_index_rows(const struct store_pool_row *rows, size_t count,
+                                            const char *active_id)
+{
+    if (active_id && *active_id)
+        for (size_t i = 0; i < count; i++)
+            if (strcmp(rows[i].key, active_id) == 0 && store_row_enabled(&rows[i]) &&
+                store_row_token(&rows[i]))
+                return i;
+    for (size_t i = 0; i < count; i++)
+        if (store_row_enabled(&rows[i]) && store_row_token(&rows[i]))
+            return i;
+    return SIZE_MAX;
+}
+
+static size_t store_pool_initial_index(const struct store_pool *pool)
+{
+    return store_pool_initial_index_rows(pool->rows, pool->count, pool->active_id);
+}
+
+static size_t store_hooks_count(void *ctx)
+{
+    return ((struct store_pool *)ctx)->count;
+}
+
+static int store_hooks_usable(void *ctx, size_t index)
+{
+    struct store_pool *pool = ctx;
+    return index < pool->count && !pool->rows[index].exhausted &&
+           store_row_enabled(&pool->rows[index]) && store_row_token(&pool->rows[index]) != NULL;
+}
+
+static void store_hooks_mark_exhausted(void *ctx, size_t index)
+{
+    struct store_pool *pool = ctx;
+    if (index < pool->count)
+        pool->rows[index].exhausted = 1;
+}
+
+static size_t store_hooks_default_index(void *ctx)
+{
+    return store_pool_initial_index(ctx);
+}
+
+static char *store_hooks_key_at(void *ctx, size_t index)
+{
+    struct store_pool *pool = ctx;
+    return index < pool->count ? xstrdup(pool->rows[index].key) : NULL;
+}
+
+static const char *store_hooks_label_at(void *ctx, size_t index)
+{
+    struct store_pool *pool = ctx;
+    return index < pool->count ? pool->rows[index].label : NULL;
+}
+
+static const struct pool_hooks STORE_POOL_HOOKS = {
+    .count = store_hooks_count,
+    .is_usable = store_hooks_usable,
+    .mark_quota_exhausted = store_hooks_mark_exhausted,
+    .default_index = store_hooks_default_index,
+    .key_at = store_hooks_key_at,
+    .label_at = store_hooks_label_at,
+};
+
+static char *store_target_key(void *ctx, size_t index)
+{
+    return store_hooks_key_at(ctx, index);
+}
+
+static const char *store_target_label(void *ctx, size_t index)
+{
+    return store_hooks_label_at(ctx, index);
+}
+
+static const char *store_target_id(void *ctx, size_t index)
+{
+    struct store_pool *pool = ctx;
+    return index < pool->count ? pool->rows[index].id : NULL;
+}
+
+static int store_target_enabled(void *ctx, size_t index)
+{
+    struct store_pool *pool = ctx;
+    return index < pool->count && store_row_enabled(&pool->rows[index]);
+}
+
+static size_t store_target_resolve_enabled(struct store_pool *pool, const char *target)
+{
+    struct pool_target_source source = {
+        .count = pool->count,
+        .ctx = pool,
+        .key_of = store_target_key,
+        .label_of = store_target_label,
+        .id_of = store_target_id,
+        .is_enabled = store_target_enabled,
+    };
+    struct pool_target_result result = {0};
+    enum pool_target_status status = pool_target_resolve(&source, target, &result);
+    size_t idx = (status == POOL_TARGET_OK && result.target_enabled) ? result.index : SIZE_MAX;
+    pool_target_result_free(&result);
+    return idx;
+}
+
+static int store_pool_prepare(void *auth, int allow_refresh, http_tick_cb tick, void *tick_user)
+{
+    (void)allow_refresh;
+    (void)tick;
+    (void)tick_user;
+    struct store_pool *pool = auth;
+    if (pool->st.pin_explicit && pool->st.pin_key) {
+        size_t pinned = store_pool_index_of_key(pool, pool->st.pin_key);
+        if (pinned != SIZE_MAX && store_row_enabled(&pool->rows[pinned]) &&
+            store_row_token(&pool->rows[pinned])) {
+            pool->current = pinned;
+            pool->st.current = pinned;
+            return 0;
+        }
+        return -1;
+    }
+    if (pool->current < pool->count && store_row_enabled(&pool->rows[pool->current]) &&
+        store_row_token(&pool->rows[pool->current])) {
+        pool->st.current = pool->current;
+        return 0;
+    }
+    size_t next = store_pool_initial_index(pool);
+    if (next == SIZE_MAX)
+        return -1;
+    pool->current = next;
+    pool->st.current = next;
+    return 0;
+}
+
+static char **store_pool_headers(const void *auth, const char *session_id, int streaming)
+{
+    (void)session_id;
+    (void)streaming;
+    const struct store_pool *pool = auth;
+    size_t idx = SIZE_MAX;
+    if (pool->st.pin_explicit && pool->st.pin_key) {
+        size_t pinned = store_pool_index_of_key(pool, pool->st.pin_key);
+        if (pinned != SIZE_MAX && store_row_enabled(&pool->rows[pinned]) &&
+            store_row_token(&pool->rows[pinned]))
+            idx = pinned;
+    }
+    if (idx == SIZE_MAX && pool->current < pool->count &&
+        store_row_enabled(&pool->rows[pool->current]) &&
+        store_row_token(&pool->rows[pool->current]))
+        idx = pool->current;
+    if (idx == SIZE_MAX)
+        idx = store_pool_initial_index(pool);
+
+    const char *token = idx != SIZE_MAX ? store_row_token(&pool->rows[idx]) : NULL;
+    if (token)
+        trace_register_secret(token);
+    char **base_headers = pool_headers_for_token(
+        token, NULL, pool->messages_scheme ? POOL_AUTH_X_API_KEY : POOL_AUTH_BEARER);
+    char *version_header = (token && pool->messages_scheme && pool->version)
+                               ? xasprintf("anthropic-version: %s", pool->version)
+                               : NULL;
+    const char *items[3] = {base_headers ? base_headers[0] : NULL, version_header, NULL};
+    char **headers = string_array_concat(items, NULL);
+    free(version_header);
+    string_array_free(base_headers);
+    return headers;
+}
+
+static int store_pool_recover(void *auth, int *retried, http_tick_cb tick, void *tick_user)
+{
+    (void)auth;
+    (void)retried;
+    (void)tick;
+    (void)tick_user;
+    return 0;
+}
+
+static int store_pool_failover(void *auth, const struct http_quota_evidence *evidence,
+                               http_tick_cb tick, void *tick_user)
+{
+    (void)tick;
+    (void)tick_user;
+    struct store_pool *pool = auth;
+    if (pool->st.pin_explicit || !pool->quota.enabled)
+        return 0;
+    if (!quota_policy_match(&pool->quota, evidence))
+        return 0;
+
+    struct pool_hooks hooks = STORE_POOL_HOOKS;
+    hooks.ctx = pool;
+    pool->st.current = pool->current;
+    size_t from = pool->current < pool->count ? pool->current : 0;
+    size_t next = pool_quota_failover_step(&pool->st, &hooks, from);
+    if (next == SIZE_MAX)
+        return 0;
+    pool->current = next;
+    pool->st.current = next;
+    return 1;
+}
+
+static const char *store_pool_account_id(const void *auth)
+{
+    const struct store_pool *pool = auth;
+    return pool->current < pool->count ? pool->rows[pool->current].key : NULL;
+}
+
+static int store_pool_pin_account(void *auth, const char *account_id)
+{
+    struct store_pool *pool = auth;
+    pool->st.pool_exhausted = 0;
+    if (!account_id || !*account_id) {
+        pool->st.current = pool->current;
+        struct pool_hooks hooks = STORE_POOL_HOOKS;
+        hooks.ctx = pool;
+        pool_state_unpin(&pool->st, &hooks, NULL, 1);
+        return 0;
+    }
+    size_t idx = store_target_resolve_enabled(pool, account_id);
+    if (idx == SIZE_MAX)
+        return -1;
+    pool_state_bind(&pool->st, pool->rows[idx].key, idx, 1);
+    pool->current = idx;
+    pool->st.rr_hold_once = 1;
+    return 0;
+}
+
+static int store_pool_is_hard_pinned(const void *auth)
+{
+    return ((const struct store_pool *)auth)->st.pin_explicit != 0;
+}
+
+static enum provider_preferred_result store_pool_set_preferred(void *auth, const char *account_id)
+{
+    struct store_pool *pool = auth;
+    pool->st.pool_exhausted = 0;
+    pool->st.pin_explicit = 0;
+    if (!account_id || !*account_id)
+        return PROVIDER_PREFERRED_OK;
+    size_t idx = store_target_resolve_enabled(pool, account_id);
+    if (idx == SIZE_MAX || !store_row_token(&pool->rows[idx]))
+        return PROVIDER_PREFERRED_MISSING;
+    pool_state_bind(&pool->st, pool->rows[idx].key, idx, 0);
+    pool->current = idx;
+    pool->st.rr_hold_once = 1;
+    return PROVIDER_PREFERRED_OK;
+}
+
+static void store_pool_begin_user_turn(void *auth)
+{
+    struct store_pool *pool = auth;
+    pool->st.pool_exhausted = 0;
+    if (pool->strategy != CODEX_ROTATION_ROUND_ROBIN || pool->st.pin_explicit || pool->count == 0)
+        return;
+    struct pool_hooks hooks = STORE_POOL_HOOKS;
+    hooks.ctx = pool;
+    pool->st.current = pool->current;
+    size_t next = pool_rr_turn_step(&pool->st, &hooks);
+    if (next != SIZE_MAX) {
+        pool->current = next;
+        pool->st.current = next;
+    }
+}
+
+static size_t store_pool_pool_size(const void *auth)
+{
+    return auth ? ((const struct store_pool *)auth)->count : 0;
+}
+
+static char *store_pool_take_notice(void *auth)
+{
+    return pool_state_take_notice(&((struct store_pool *)auth)->st);
+}
+
+static char *store_pool_error_message(void *auth, long http_status, const char *error_body)
+{
+    (void)error_body;
+    struct store_pool *pool = auth;
+    if (http_status == 429 && pool->st.pool_exhausted)
+        return xasprintf("%s: all pool accounts are quota-exhausted or unavailable — retry later "
+                         "or run /accounts",
+                         pool->st.route_label);
+    return NULL;
+}
+
+static char *store_pool_unauthorized_message(void *auth)
+{
+    struct store_pool *pool = auth;
+    if (pool->st.pin_explicit && pool->st.pin_key) {
+        size_t pinned = store_pool_index_of_key(pool, pool->st.pin_key);
+        if (pinned != SIZE_MAX && store_row_enabled(&pool->rows[pinned]) &&
+            store_row_token(&pool->rows[pinned]))
+            return NULL;
+    } else if (pool->current < pool->count && store_row_enabled(&pool->rows[pool->current]) &&
+               store_row_token(&pool->rows[pool->current])) {
+        return NULL;
+    }
+    return xasprintf("%s: no enabled account in pool — check /accounts list", pool->st.route_label);
+}
+
+static void store_pool_destroy(void *auth)
+{
+    struct store_pool *pool = auth;
+    if (!pool)
+        return;
+    store_pool_rows_free(pool->rows, pool->count);
+    free(pool->active_id);
+    free(pool->store_key);
+    pool_state_free(&pool->st);
+    quota_policy_free(&pool->quota);
+    free(pool);
+}
+
+/* Read-only cred_store read distinguishing an absent store/entry (0, *entry_out NULL) from a
+ * store read or JSON parse failure (-1). Never takes the writer lock or writes the store. */
+static int store_pool_read_entry(const char *store_key, json_t **entry_out)
+{
+    *entry_out = NULL;
+    char *path = cred_store_file_path();
+    if (!path)
+        return -1;
+    char *text = fs_read_file(path, NULL);
+    if (!text) {
+        int missing = access(path, F_OK) != 0 && errno == ENOENT;
+        free(path);
+        return missing ? 0 : -1;
+    }
+    free(path);
+
+    json_t *root = json_loads(text, 0, NULL);
+    free(text);
+    if (!json_is_object(root)) {
+        json_decref(root);
+        return -1;
+    }
+    json_t *entry = json_object_get(root, store_key);
+    if (entry)
+        json_incref(entry);
+    json_decref(root);
+    *entry_out = entry;
+    return 0;
+}
+
+static int store_pool_reload(struct store_pool *pool)
+{
+    json_t *entry = NULL;
+    if (store_pool_read_entry(pool->store_key, &entry) != 0)
+        return -1;
+
+    struct store_pool_row *new_rows = NULL;
+    size_t new_count = 0;
+    char *new_active = NULL;
+    store_pool_parse_rows(entry, &new_rows, &new_count, &new_active);
+    json_decref(entry);
+
+    for (size_t ni = 0; ni < new_count; ni++) {
+        for (size_t oi = 0; oi < pool->count; oi++) {
+            if (strcmp(new_rows[ni].key, pool->rows[oi].key) == 0) {
+                new_rows[ni].exhausted = pool->rows[oi].exhausted;
+                break;
+            }
+        }
+    }
+
+    char *old_serving = pool->current < pool->count ? xstrdup(pool->rows[pool->current].key) : NULL;
+    char *old_pin = pool->st.pin_key ? xstrdup(pool->st.pin_key) : NULL;
+    int keep_pin = pool->st.pin_explicit;
+    size_t new_current = SIZE_MAX;
+
+    if (keep_pin) {
+        size_t pin_idx = store_pool_index_in_rows(new_rows, new_count, old_pin);
+        if (pin_idx != SIZE_MAX) {
+            new_current = pin_idx;
+        } else {
+            keep_pin = 0;
+            pool_state_push_notice(&pool->st,
+                                   xasprintf("%s: pinned account %s removed — pin cleared",
+                                             pool->st.route_label, old_pin ? old_pin : ""));
+        }
+    }
+    if (!keep_pin) {
+        size_t serving_idx = store_pool_index_in_rows(new_rows, new_count, old_serving);
+        if (serving_idx != SIZE_MAX && store_row_enabled(&new_rows[serving_idx]) &&
+            store_row_token(&new_rows[serving_idx]))
+            new_current = serving_idx;
+        else
+            new_current = store_pool_initial_index_rows(new_rows, new_count, new_active);
+    }
+
+    free(old_serving);
+    free(old_pin);
+    store_pool_rows_free(pool->rows, pool->count);
+    free(pool->active_id);
+
+    pool->rows = new_rows;
+    pool->count = new_count;
+    pool->active_id = new_active;
+    pool->current = new_current;
+    pool_state_bind(&pool->st, new_current != SIZE_MAX ? pool->rows[new_current].key : NULL,
+                    new_current, keep_pin);
+    pool->st.rr_hold_once = 1;
+    return 0;
+}
+
+static const struct http_auth_ops STORE_POOL_OPS = {
+    .prepare = store_pool_prepare,
+    .headers = store_pool_headers,
+    .recover = store_pool_recover,
+    .failover = store_pool_failover,
+    .pool_size = store_pool_pool_size,
+    .unauthorized_message = store_pool_unauthorized_message,
+    .account_id = store_pool_account_id,
+    .pin_account = store_pool_pin_account,
+    .take_notice = store_pool_take_notice,
+    .is_hard_pinned = store_pool_is_hard_pinned,
+    .set_preferred = store_pool_set_preferred,
+    .begin_user_turn = store_pool_begin_user_turn,
+    .error_message = store_pool_error_message,
+    .destroy = store_pool_destroy,
+};
+
+static struct http_auth_source store_pool_auth_source(const char *prefix, const char *store_key,
+                                                      int messages_scheme)
+{
+    struct http_auth_source source = {0};
+    struct store_pool *pool = xcalloc(1, sizeof(*pool));
+    pool->store_key = xstrdup(store_key);
+    pool->messages_scheme = messages_scheme;
+    pool->strategy = codex_rotation_strategy_for(prefix);
+    pool_state_init(&pool->st, store_key);
+    resolve_quota_policy(prefix, store_key, &pool->quota);
+
+    json_t *entry = cred_store_get(store_key);
+    store_pool_parse_rows(entry, &pool->rows, &pool->count, &pool->active_id);
+    json_decref(entry);
+    pool->current = store_pool_initial_index(pool);
+    pool_state_bind(&pool->st, pool->current != SIZE_MAX ? pool->rows[pool->current].key : NULL,
+                    pool->current, 0);
+    pool->st.rr_hold_once = 1;
+
+    source.ops = &STORE_POOL_OPS;
+    source.state = pool;
+    return source;
+}
+
+/* Pool size for the transport failover budget: env key pools report their configured count
+ * directly, other auth sources report pool_size when implemented. Saturates at UINT_MAX so
+ * size_t-to-unsigned conversion cannot wrap. */
+static unsigned stream_failover_budget(const struct http_auth_source *auth)
+{
+    size_t pool_size = 0;
+    if (auth->ops == &KEY_POOL_OPS)
+        pool_size = auth->state ? ((const struct key_pool *)auth->state)->count : 0;
+    else if (auth->ops->pool_size)
+        pool_size = auth->ops->pool_size(auth->state);
+    return pool_size > (size_t)UINT_MAX ? UINT_MAX : (unsigned)pool_size;
 }
 
 /* The wire `model` speaks: the first matching model_apis rule, else the catalog hint on a
@@ -841,7 +1694,9 @@ static int http_provider_stream(struct provider *base, const struct context *con
             request.recover = stream_auth_recover;
         if (provider->auth.ops->failover)
             request.failover = stream_auth_failover;
+        request.max_failovers = stream_failover_budget(&provider->auth);
         request.error_message = stream_auth_error_message;
+        request.quota_marker_header = provider->quota_marker_header;
     }
     stream.callback = callback;
     stream.callback_user = callback_user;
@@ -869,6 +1724,7 @@ static void http_provider_destroy(struct provider *base)
     free(provider->catalog_id);
     free(provider->endpoint);
     free(provider->config_prefix);
+    free(provider->quota_marker_header);
     free(provider->version);
     free(provider->cache_ttl);
     free(provider->reasoning_field);
@@ -1007,6 +1863,30 @@ const char *http_provider_api_key(const struct provider *provider)
     return ((const struct http_provider *)provider)->api_key;
 }
 
+enum http_provider_pool_kind http_provider_pool_kind(const struct provider *provider)
+{
+    /* Base provider is embedded first, but non-http adapters are smaller than http_provider. */
+    if (!provider || provider->destroy != http_provider_destroy)
+        return HTTP_PROVIDER_POOL_NONE;
+    return ((const struct http_provider *)provider)->pool_kind;
+}
+
+int http_provider_reload_auth(struct provider *provider)
+{
+    if (!provider)
+        return -1;
+    if (provider->destroy != http_provider_destroy)
+        return 0;
+    struct http_provider *hp = (struct http_provider *)provider;
+    if (hp->pool_kind == HTTP_PROVIDER_POOL_CODEX) {
+        codex_provider_reload_auth(provider);
+        return 0;
+    }
+    if (hp->auth.ops == &STORE_POOL_OPS)
+        return store_pool_reload(hp->auth.state);
+    return 0;
+}
+
 char **http_provider_metadata_headers(const struct provider *provider)
 {
     const struct http_provider *hp = (const struct http_provider *)provider;
@@ -1115,6 +1995,13 @@ void http_provider_availability(const struct provider_def *def, struct provider_
 
     char *prefix = xasprintf("providers.%s", def->id);
     if (!def->auth_source) {
+        if (resolve_route_storage(prefix) == ROUTE_STORAGE_CRED_STORE) {
+            out->available = 1;
+            out->reason = NULL;
+            free(prefix);
+            free(base);
+            return;
+        }
         char **names = NULL;
         size_t count = parse_env_name_list(config_scoped_str(prefix, "api_key_pool_env"), &names);
         if (count > 0) {
@@ -1390,12 +2277,34 @@ struct provider *http_provider_new(const struct provider_def *def)
     /* Resolved regardless of the default wire: per-model rules can route to Messages. */
     const char *version = config_scoped_str(prefix, "version");
     provider->version = xstrdup(version && *version ? version : MESSAGES_DEFAULT_VERSION);
+    if (def->auth_source == codex_auth_source)
+        provider->pool_kind = HTTP_PROVIDER_POOL_CODEX;
     if (!provider->auth.ops && !def->auth_source) {
-        struct http_auth_source pool_auth =
-            key_pool_auth_source(prefix, wire == &WIRE_ANTHROPIC_MESSAGES);
+        enum route_storage_mode storage = resolve_route_storage(prefix);
+        struct http_auth_source pool_auth = {0};
+        if (storage == ROUTE_STORAGE_CRED_STORE) {
+            pool_auth = store_pool_auth_source(prefix, provider_canonical_id(name),
+                                               wire == &WIRE_ANTHROPIC_MESSAGES);
+            if (pool_auth.ops) {
+                ((struct store_pool *)pool_auth.state)->version = provider->version;
+                provider->pool_kind = HTTP_PROVIDER_POOL_STORE;
+            }
+        } else if (storage == ROUTE_STORAGE_INVALID) {
+            hax_warn(
+                "provider '%s': invalid accounts.storage value '%s' — no account pool attached",
+                name, route_accounts_raw(prefix, "storage"));
+        } else {
+            pool_auth = key_pool_auth_source(prefix, name, wire == &WIRE_ANTHROPIC_MESSAGES);
+            if (pool_auth.ops)
+                provider->pool_kind = HTTP_PROVIDER_POOL_ENV;
+        }
         if (pool_auth.ops) {
-            ((struct key_pool *)pool_auth.state)->version = provider->version;
             provider->auth = pool_auth;
+            if (provider->pool_kind == HTTP_PROVIDER_POOL_ENV)
+                ((struct key_pool *)pool_auth.state)->version = provider->version;
+            const char *marker_header = route_accounts_raw(prefix, "quota_header");
+            if (marker_header && *marker_header && quota_header_name_valid(marker_header))
+                provider->quota_marker_header = xstrdup(marker_header);
         }
     }
 

@@ -3,6 +3,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "item.h"
 #include "provider.h"
@@ -15,8 +16,9 @@ int stream_retry_run(const struct stream_retry *request, stream_cb callback, voi
                      http_tick_cb tick, void *tick_user)
 {
     /* Pool sources mark each exhausted credential in memory so a pass never revisits one; this
-     * cap also bounds a misbehaving source that switches forever without consuming retries. */
-    const unsigned max_failovers = 64;
+     * cap also bounds a misbehaving source that switches forever without consuming retries.
+     * Pool callers pass pool size so pools above 64 are never truncated mid-pass. */
+    const unsigned max_failovers = request->max_failovers > 64u ? request->max_failovers : 64u;
     unsigned failovers = 0;
     struct retry_policy policy = retry_policy_default();
     struct http_response response = {0};
@@ -30,9 +32,10 @@ int stream_retry_run(const struct stream_retry *request, stream_cb callback, voi
         parser_live = 1;
 
         char **headers = request->build_headers(request->ctx);
-        result = http_sse_post(request->endpoint, (const char *const *)headers, request->body,
-                               request->body_len, policy.idle_timeout_s, request->parser_feed,
-                               request->ctx, tick, tick_user, &response);
+        result = http_sse_post_ex(request->endpoint, (const char *const *)headers, request->body,
+                                  request->body_len, policy.idle_timeout_s, request->parser_feed,
+                                  request->ctx, tick, tick_user, request->quota_marker_header,
+                                  &response);
         string_array_free(headers);
 
         if (!response.cancelled && request->recover &&
@@ -49,11 +52,15 @@ int stream_retry_run(const struct stream_retry *request, stream_cb callback, voi
          * is retried like any transient failure. */
         int died_midstream = response.status >= 200 && response.status < 300 &&
                              request->parser_complete && !request->parser_complete(request->ctx);
+        const char *marker =
+            response.rate_limit_reached_type[0] ? response.rate_limit_reached_type : NULL;
+        if (request->quota_marker_header && *request->quota_marker_header &&
+            strcasecmp(request->quota_marker_header, "x-codex-rate-limit-reached-type") != 0)
+            marker = response.custom_quota_marker[0] ? response.custom_quota_marker : NULL;
         struct http_quota_evidence evidence = {
             .status = response.status,
             .died_midstream = died_midstream,
-            .rate_limit_marker =
-                response.rate_limit_reached_type[0] ? response.rate_limit_reached_type : NULL,
+            .rate_limit_marker = marker,
             .error_body = response.error_body,
         };
         if (!response.cancelled && request->failover && failovers < max_failovers &&

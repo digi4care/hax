@@ -11,6 +11,7 @@ struct http_response {
     char *error_body;                 /* heap-owned; NULL on success or cancellation */
     long retry_after_ms;              /* 0 when Retry-After is absent or invalid */
     char rate_limit_reached_type[64]; /* trimmed x-codex-rate-limit-reached-type; "" when absent */
+    char custom_quota_marker[64];     /* trimmed custom quota marker header; "" when absent */
     int cancelled;
 };
 
@@ -31,6 +32,12 @@ typedef int (*http_tick_cb)(void *user);
 int http_sse_post(const char *url, const char *const *headers, const char *body, size_t body_len,
                   long idle_timeout_s, sse_cb cb, void *user, http_tick_cb tick, void *tick_user,
                   struct http_response *response);
+
+/* Same as http_sse_post, additionally capturing `quota_marker_header` (case-insensitive header
+ * name; NULL/empty or names with CR, LF, or colon ignored) into response.custom_quota_marker. */
+int http_sse_post_ex(const char *url, const char *const *headers, const char *body, size_t body_len,
+                     long idle_timeout_s, sse_cb cb, void *user, http_tick_cb tick, void *tick_user,
+                     const char *quota_marker_header, struct http_response *response);
 
 /* Synchronous GET into a heap-owned NUL-terminated buffer. `headers` is a NULL-terminated array and
  * may be NULL. Returns 0 on a non-empty 2xx response; otherwise returns -1 and sets `*out` to NULL.

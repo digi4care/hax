@@ -543,6 +543,368 @@ static void test_sse_header_capture(void)
         free(response.error_body);
     }
 }
+
+static int run_custom_quota_exchange(const char *response_text, const char *quota_marker_header,
+                                     int use_ex, struct http_response *response)
+{
+    struct loopback server = {.response = response_text};
+    int port = loopback_start(&server);
+    EXPECT(port > 0);
+    if (port <= 0)
+        return -1;
+
+    char url[64];
+    make_url(url, sizeof(url), port);
+    struct event_capture capture = {0};
+    int result;
+    if (use_ex) {
+        result = http_sse_post_ex(url, NULL, "{}", 2, 2, capture_event, &capture, NULL, NULL,
+                                  quota_marker_header, response);
+    } else {
+        result =
+            http_sse_post(url, NULL, "{}", 2, 2, capture_event, &capture, NULL, NULL, response);
+    }
+    loopback_stop(&server);
+    return result;
+}
+
+static void make_custom_quota_429(char *buf, size_t size, const char *quota_value)
+{
+    static const char error_body[] = "{\"error\":{\"code\":\"x\"}}";
+    snprintf(buf, size,
+             "HTTP/1.1 429 Too Many Requests\r\n"
+             "X-Acme-Quota: %s\r\n"
+             "x-codex-rate-limit-reached-type: shared_workspace_credits\r\n"
+             "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+             quota_value, sizeof(error_body) - 1, error_body);
+}
+
+static void test_http_sse_post_custom_quota_marker_capture(void)
+{
+    char response_429[512];
+    make_custom_quota_429(response_429, sizeof(response_429), "seat-hard-limit");
+
+    /* Custom marker and Codex marker captured simultaneously on 429. */
+    {
+        struct http_response response;
+        int result = run_custom_quota_exchange(response_429, "X-Acme-Quota", 1, &response);
+        EXPECT(result == 0);
+        EXPECT(response.status == 429);
+        EXPECT(strcmp(response.custom_quota_marker, "seat-hard-limit") == 0);
+        EXPECT_STR_EQ(response.rate_limit_reached_type, "shared_workspace_credits");
+        free(response.error_body);
+    }
+    /* quota_marker_header name match is case-insensitive. */
+    {
+        struct http_response response;
+        int result = run_custom_quota_exchange(response_429, "x-acme-quota", 1, &response);
+        EXPECT(result == 0);
+        EXPECT_STR_EQ(response.custom_quota_marker, "seat-hard-limit");
+        EXPECT_STR_EQ(response.rate_limit_reached_type, "shared_workspace_credits");
+        free(response.error_body);
+    }
+    /* Legacy http_sse_post leaves custom_quota_marker empty without losing Codex marker. */
+    {
+        struct http_response response;
+        int result = run_custom_quota_exchange(response_429, NULL, 0, &response);
+        EXPECT(result == 0);
+        EXPECT(response.custom_quota_marker[0] == '\0');
+        EXPECT_STR_EQ(response.custom_quota_marker, "");
+        EXPECT_STR_EQ(response.rate_limit_reached_type, "shared_workspace_credits");
+        free(response.error_body);
+    }
+    /* Capture happens on response headers for non-429 statuses too. */
+    {
+        static const char response_200[] = "HTTP/1.1 200 OK\r\n"
+                                           "X-Acme-Quota: seat-hard-limit\r\n"
+                                           "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+        struct http_response response;
+        int result = run_custom_quota_exchange(response_200, "x-acme-quota", 1, &response);
+        EXPECT(result == 0);
+        EXPECT(response.status == 200);
+        EXPECT_STR_EQ(response.custom_quota_marker, "seat-hard-limit");
+        EXPECT_STR_EQ(response.rate_limit_reached_type, "");
+        free(response.error_body);
+    }
+    /* Oversized 80-byte value is dropped whole, never truncated. */
+    {
+        char value_80[81];
+        memset(value_80, 'a', 80);
+        value_80[80] = '\0';
+        char response_text[512];
+        make_custom_quota_429(response_text, sizeof(response_text), value_80);
+        struct http_response response;
+        int result = run_custom_quota_exchange(response_text, "X-Acme-Quota", 1, &response);
+        EXPECT(result == 0);
+        EXPECT_STR_EQ(response.custom_quota_marker, "");
+        free(response.error_body);
+    }
+    /* Boundary from capture_rate_limit_marker: max is sizeof(field) - 1 == 63, 64 dropped. */
+    {
+        char value_63[64];
+        memset(value_63, 'b', 63);
+        value_63[63] = '\0';
+        char response_text[512];
+        make_custom_quota_429(response_text, sizeof(response_text), value_63);
+        struct http_response response;
+        int result = run_custom_quota_exchange(response_text, "X-Acme-Quota", 1, &response);
+        EXPECT(result == 0);
+        EXPECT_STR_EQ(response.custom_quota_marker, value_63);
+        free(response.error_body);
+    }
+    {
+        char value_64[65];
+        memset(value_64, 'b', 64);
+        value_64[64] = '\0';
+        char response_text[512];
+        make_custom_quota_429(response_text, sizeof(response_text), value_64);
+        struct http_response response;
+        int result = run_custom_quota_exchange(response_text, "X-Acme-Quota", 1, &response);
+        EXPECT(result == 0);
+        EXPECT_STR_EQ(response.custom_quota_marker, "");
+        free(response.error_body);
+    }
+    /* Leading and trailing OWS around the value is trimmed. */
+    {
+        char response_text[512];
+        make_custom_quota_429(response_text, sizeof(response_text), "   seat-hard-limit  ");
+        struct http_response response;
+        int result = run_custom_quota_exchange(response_text, "X-Acme-Quota", 1, &response);
+        EXPECT(result == 0);
+        EXPECT_STR_EQ(response.custom_quota_marker, "seat-hard-limit");
+        free(response.error_body);
+    }
+    /* Invalid quota_marker_header names (colon, CR/LF, empty, NULL) never capture. */
+    static const char *const invalid_names[] = {
+        "X-Acme:Inject",
+        "X-Acme\r\nInject",
+        "",
+        NULL,
+    };
+    for (size_t i = 0; i < sizeof(invalid_names) / sizeof(invalid_names[0]); i++) {
+        struct http_response response;
+        int result = run_custom_quota_exchange(response_429, invalid_names[i], 1, &response);
+        EXPECT(result == 0);
+        EXPECT(response.custom_quota_marker[0] == '\0');
+        EXPECT_STR_EQ(response.custom_quota_marker, "");
+        EXPECT_STR_EQ(response.rate_limit_reached_type, "shared_workspace_credits");
+        free(response.error_body);
+    }
+}
+
+static void expect_sse_marker(const char *response_text, const char *expected_marker)
+{
+    struct loopback server = {.response = response_text};
+    int port = loopback_start(&server);
+    EXPECT(port > 0);
+    if (port <= 0)
+        return;
+    char url[64];
+    make_url(url, sizeof(url), port);
+    struct http_response response;
+    int result = http_sse_post(url, NULL, "{}", 2, 2, NULL, NULL, NULL, NULL, &response);
+    loopback_stop(&server);
+    EXPECT(result == 0);
+    EXPECT_STR_EQ(response.rate_limit_reached_type, expected_marker);
+    EXPECT(response.rate_limit_reached_type[63] == '\0');
+    EXPECT(strlen(response.rate_limit_reached_type) <= 63);
+    free(response.error_body);
+}
+
+static void test_sse_header_capture_edges(void)
+{
+    static const char owner_marker[] = "workspace_owner_usage_limit_reached";
+    static const char member_marker[] = "workspace_member_usage_limit_reached";
+
+    /* Exact member marker and OWS containing tabs. */
+    expect_sse_marker("HTTP/1.1 429 Too Many Requests\r\n"
+                      "x-codex-rate-limit-reached-type: workspace_member_usage_limit_reached\r\n"
+                      "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                      member_marker);
+    expect_sse_marker("HTTP/1.1 429 Too Many Requests\r\n"
+                      "X-CODEX-RATE-LIMIT-REACHED-TYPE:\t \tworkspace_member_usage_limit_reached"
+                      "\t\t \r\n"
+                      "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                      member_marker);
+
+    /* Exact 63-byte boundary value is accepted verbatim and NUL-terminated. */
+    {
+        char value_63[64];
+        size_t owner_len = strlen(owner_marker);
+        memcpy(value_63, owner_marker, owner_len);
+        memset(value_63 + owner_len, 'b', 63 - owner_len);
+        value_63[63] = '\0';
+        char resp[512];
+        snprintf(resp, sizeof(resp),
+                 "HTTP/1.1 429 Too Many Requests\r\n"
+                 "x-codex-rate-limit-reached-type: %s\r\n"
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                 value_63);
+        expect_sse_marker(resp, value_63);
+    }
+
+    /* Exactly 64 bytes with first 34 bytes equal to a valid marker -> rejected whole. */
+    {
+        char value_64[65];
+        size_t owner_len = strlen(owner_marker);
+        memcpy(value_64, owner_marker, owner_len);
+        memset(value_64 + owner_len, 'b', 64 - owner_len);
+        value_64[64] = '\0';
+        char resp[512];
+        snprintf(resp, sizeof(resp),
+                 "HTTP/1.1 429 Too Many Requests\r\n"
+                 "x-codex-rate-limit-reached-type: %s\r\n"
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                 value_64);
+        expect_sse_marker(resp, "");
+    }
+
+    /* 200-byte value with first 63 bytes = valid marker + padding -> rejected, never truncated. */
+    {
+        char value_200[201];
+        size_t member_len = strlen(member_marker);
+        memcpy(value_200, member_marker, member_len);
+        memset(value_200 + member_len, 'x', 200 - member_len);
+        value_200[200] = '\0';
+        char resp[512];
+        snprintf(resp, sizeof(resp),
+                 "HTTP/1.1 429 Too Many Requests\r\n"
+                 "x-codex-rate-limit-reached-type: %s\r\n"
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                 value_200);
+        expect_sse_marker(resp, "");
+    }
+
+    /* Empty and whitespace-only header values capture as "". */
+    expect_sse_marker("HTTP/1.1 429 Too Many Requests\r\n"
+                      "x-codex-rate-limit-reached-type:\r\n"
+                      "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                      "");
+    expect_sse_marker("HTTP/1.1 429 Too Many Requests\r\n"
+                      "x-codex-rate-limit-reached-type: \t \r\n"
+                      "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                      "");
+
+    /* Repeated headers: deterministic last-occurrence wins; a trailing empty or oversized
+     * header clears an earlier valid marker because the capture buffer is reset per header. */
+    expect_sse_marker("HTTP/1.1 429 Too Many Requests\r\n"
+                      "x-codex-rate-limit-reached-type: workspace_owner_usage_limit_reached\r\n"
+                      "x-codex-rate-limit-reached-type: workspace_member_usage_limit_reached\r\n"
+                      "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                      member_marker);
+    expect_sse_marker("HTTP/1.1 429 Too Many Requests\r\n"
+                      "x-codex-rate-limit-reached-type: workspace_member_usage_limit_reached\r\n"
+                      "X-Codex-Rate-Limit-Reached-Type: workspace_owner_usage_limit_reached\r\n"
+                      "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                      owner_marker);
+    expect_sse_marker("HTTP/1.1 429 Too Many Requests\r\n"
+                      "x-codex-rate-limit-reached-type: workspace_owner_usage_limit_reached\r\n"
+                      "x-codex-rate-limit-reached-type:\r\n"
+                      "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                      "");
+    {
+        char resp[512];
+        char value_64[65];
+        memset(value_64, 'z', 64);
+        value_64[64] = '\0';
+        snprintf(resp, sizeof(resp),
+                 "HTTP/1.1 429 Too Many Requests\r\n"
+                 "x-codex-rate-limit-reached-type: workspace_owner_usage_limit_reached\r\n"
+                 "x-codex-rate-limit-reached-type: %s\r\n"
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                 value_64);
+        expect_sse_marker(resp, "");
+    }
+
+    /* Non-429 statuses also run header capture before status dispatch. */
+    expect_sse_marker("HTTP/1.1 200 OK\r\n"
+                      "x-codex-rate-limit-reached-type: workspace_member_usage_limit_reached\r\n"
+                      "Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+                      member_marker);
+}
+
+static void expect_retry_after_ms(const char *raw_response, long expected_ms)
+{
+    struct loopback server = {.response = raw_response};
+    int port = loopback_start(&server);
+    EXPECT(port > 0);
+    if (port <= 0)
+        return;
+    char url[64];
+    make_url(url, sizeof(url), port);
+    struct http_response response;
+    int rc = http_sse_post(url, NULL, "{}", 2, 2, NULL, NULL, NULL, NULL, &response);
+    loopback_stop(&server);
+    EXPECT(rc == 0);
+    EXPECT(response.retry_after_ms == expected_ms);
+    free(response.error_body);
+}
+
+static void expect_custom_marker(const char *marker_header, const char *raw_response,
+                                 const char *expected_marker)
+{
+    struct loopback server = {.response = raw_response};
+    int port = loopback_start(&server);
+    EXPECT(port > 0);
+    if (port <= 0)
+        return;
+    char url[64];
+    make_url(url, sizeof(url), port);
+    struct http_response response;
+    int rc =
+        http_sse_post_ex(url, NULL, "{}", 2, 2, NULL, NULL, NULL, NULL, marker_header, &response);
+    loopback_stop(&server);
+    EXPECT(rc == 0);
+    EXPECT_STR_EQ(response.custom_quota_marker, expected_marker);
+    free(response.error_body);
+}
+
+static void test_retry_after_and_custom_marker_edges(void)
+{
+    expect_retry_after_ms("HTTP/1.1 503 Service Unavailable\r\n"
+                          "Retry-After: 1\r\n"
+                          "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                          1000);
+    expect_retry_after_ms("HTTP/1.1 503 Service Unavailable\r\n"
+                          "Retry-After: 0\r\n"
+                          "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                          0);
+
+    /* Invalid custom marker header names are ignored by marker_header_name_valid. */
+    expect_custom_marker("",
+                         "HTTP/1.1 429 Too Many Requests\r\n"
+                         "X-Custom-Quota: seat-cap\r\n"
+                         "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                         "");
+    expect_custom_marker("bad:name",
+                         "HTTP/1.1 429 Too Many Requests\r\n"
+                         "X-Custom-Quota: seat-cap\r\n"
+                         "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                         "");
+    expect_custom_marker("bad\nname",
+                         "HTTP/1.1 429 Too Many Requests\r\n"
+                         "X-Custom-Quota: seat-cap\r\n"
+                         "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                         "");
+    expect_custom_marker("bad\rname",
+                         "HTTP/1.1 429 Too Many Requests\r\n"
+                         "X-Custom-Quota: seat-cap\r\n"
+                         "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                         "");
+    expect_custom_marker("bad\tname",
+                         "HTTP/1.1 429 Too Many Requests\r\n"
+                         "X-Custom-Quota: seat-cap\r\n"
+                         "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                         "");
+
+    /* Whitespace-only custom marker value trims to empty (capture_rate_limit_marker len==0). */
+    expect_custom_marker("X-Custom-Quota",
+                         "HTTP/1.1 429 Too Many Requests\r\n"
+                         "X-Custom-Quota:   \r\n"
+                         "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                         "");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -560,5 +922,8 @@ int main(void)
     test_sse_cancel_on_final_chunk();
     test_cancel_before_start_never_connects();
     test_sse_header_capture();
+    test_sse_header_capture_edges();
+    test_retry_after_and_custom_marker_edges();
+    test_http_sse_post_custom_quota_marker_capture();
     T_REPORT();
 }
