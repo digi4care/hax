@@ -130,9 +130,8 @@ int pool_classifier_match(const struct pool_classifier_profile *profile, const c
  * marker matches (`markers[i].header` case-insensitive vs `marker_header`, value byte-exact vs
  * evidence->rate_limit_marker) or a JSON error.code in error_body matches `error_codes`
  * byte-exactly. Pure and NULL-safe; no allow-list allocation per call. */
-int pool_allowlist_quota_match(const char *marker_header,
-                               const struct pool_header_marker *markers, size_t nmarkers,
-                               const char *const *error_codes,
+int pool_allowlist_quota_match(const char *marker_header, const struct pool_header_marker *markers,
+                               size_t nmarkers, const char *const *error_codes,
                                const struct http_quota_evidence *evidence);
 
 enum pool_rotation_strategy {

@@ -21,10 +21,12 @@ Intentionally not duplicated here (already asserted elsewhere, verified by readi
       no recovery / store-byte identity / -c coverage)
     - test_codex_failover.py::test_interactive_resume_abort_keeps_session_and_live_binding
     - test_cross_vendor_pools.py::test_store_resume_preferred_binding_and_hard_pin_quota_behavior
-    - test_repl_resume.py only has test_shows_recorded_limit (context limit label, zero account cases).
+    - test_repl_resume.py only has test_shows_recorded_limit (context limit label,
+      zero account cases).
   - Bare `/logout` via picker removing only active account + revoked flag on FakeCodex:
     test_cross_vendor_pools.py::test_codex_bare_logout_removes_only_active_pool_account. Direct
-    `/logout codex` dispatch, exact revoke request count/body (B & C NOT revoked), non-codex sentinel
+    `/logout codex` dispatch, exact revoke request count/body (B & C NOT revoked),
+    non-codex sentinel
     preservation, exact promoted active_account_id, and live session using promoted B are not
     covered there.
   - `/usage` label formatting on single-account pool:
@@ -39,7 +41,6 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 import re
 import stat
 import subprocess
@@ -62,7 +63,7 @@ def _plain(raw: bytes | str) -> str:
     return ANSI_RE.sub("", text).replace("\r", "")
 
 
-def _check(cond: bool, desc: str, ctx: object = "") -> None:
+def _check(cond: object, desc: str, ctx: object = "") -> None:
     if cond:
         return
     details = str(ctx) if ctx != "" else ""
@@ -105,7 +106,9 @@ def _post_requests(fv: fake_vendors.FakeVendors, start: int = 0) -> list[dict[st
     return [r for r in fv.requests[start:] if r.get("method") == "POST"]
 
 
-def _wait_posts(fv: fake_vendors.FakeVendors, start: int, count: int, timeout: float = 10.0) -> list[dict[str, Any]]:
+def _wait_posts(
+    fv: fake_vendors.FakeVendors, start: int, count: int, timeout: float = 10.0
+) -> list[dict[str, Any]]:
     """Bounded state polling for exact expected round-trip count on FakeVendors."""
     deadline = time.monotonic() + timeout
     posts = _post_requests(fv, start)
@@ -133,7 +136,9 @@ def _codex_row(email: str, account_id: str, rt: str, exp: int | None = None) -> 
     }
 
 
-def _codex_env(home: Path, fake: fake_codex.FakeCodex, extra: dict[str, str] | None = None) -> dict[str, str]:
+def _codex_env(
+    home: Path, fake: fake_codex.FakeCodex, extra: dict[str, str] | None = None
+) -> dict[str, str]:
     env = harness.hermetic_env(home)
     env.update(fake.env)
     env["XDG_STATE_HOME"] = str(home / "state")
@@ -166,7 +171,8 @@ def _codex_chat_posts(fake: fake_codex.FakeCodex) -> list[dict[str, Any]]:
     return [
         r
         for r in fake.requests
-        if r.get("method") == "POST" and str(r.get("path", "")).startswith("/backend-api/codex/responses")
+        if r.get("method") == "POST"
+        and str(r.get("path", "")).startswith("/backend-api/codex/responses")
     ]
 
 
@@ -180,7 +186,9 @@ def _read_session_records(path: Path) -> list[dict[str, Any]]:
 
 def _set_session_saved_account(path: Path, account: str) -> None:
     recs = _read_session_records(path)
-    _check(bool(recs) and recs[0].get("type") == "session", "real session header present", str(path))
+    _check(
+        bool(recs) and recs[0].get("type") == "session", "real session header present", str(path)
+    )
     recs[0]["account"] = account
     for rec in recs:
         if rec.get("type") == "selection":
@@ -197,7 +205,8 @@ def _last_recorded_account(path: Path) -> Any:
     return value
 
 
-# 1. Non-pinned custom route: non-default path prefix + non-default model + multi-step tool RR cadence.
+# 1. Non-pinned custom route: non-default path prefix + non-default model +
+# multi-step tool RR cadence.
 def test_custom_route_nondefault_path_tool_rr() -> None:
     home, workdir = harness.make_home()
     (workdir / "README.md").write_text("loopback tool fixture\n", encoding="utf-8")
@@ -243,7 +252,7 @@ def test_custom_route_nondefault_path_tool_rr() -> None:
         try:
             term.wait_for("❯", timeout=15)
             turn_labels: list[str] = []
-            header_fingerprints: set[tuple[str, tuple[str, str]]] = set()
+            header_fingerprints: set[tuple[str, tuple[bool, str]]] = set()
             expected_order = ["rr-k1", "rr-k2", "rr-k3"]
             for turn, exp_lbl in zip((1, 2, 3), expected_order):
                 start = len(fv.requests)
@@ -252,9 +261,17 @@ def test_custom_route_nondefault_path_tool_rr() -> None:
                 term.send("Enter")
                 term.wait_output(reply_for_label[exp_lbl].encode(), timeout=15)
                 posts = _wait_posts(fv, start, 2)
-                _check(len(posts) >= 2, f"turn {turn} made initial + tool continuation POSTs", str(len(posts)))
+                _check(
+                    len(posts) >= 2,
+                    f"turn {turn} made initial + tool continuation POSTs",
+                    str(len(posts)),
+                )
                 lbls = {p["bearer_label"] for p in posts}
-                _check(len(lbls) == 1, f"turn {turn} holds ONE Bearer key across subrequests: {lbls}", str(posts))
+                _check(
+                    len(lbls) == 1,
+                    f"turn {turn} holds ONE Bearer key across subrequests: {lbls}",
+                    str(posts),
+                )
                 _check(
                     all(p["model"] == "my-custom-model-v2" for p in posts),
                     "model ID my-custom-model-v2 constant on every round-trip",
@@ -267,7 +284,9 @@ def test_custom_route_nondefault_path_tool_rr() -> None:
                 )
                 for p in posts:
                     ct = str(p["headers"].get("content-type", ""))
-                    header_fingerprints.add((ct, ("chatgpt-account-id" in p["headers"], p["route_id"])))
+                    header_fingerprints.add(
+                        (ct, ("chatgpt-account-id" in p["headers"], p["route_id"]))
+                    )
                 turn_labels.append(next(iter(lbls)))
             _check(
                 turn_labels == ["rr-k1", "rr-k2", "rr-k3"],
@@ -348,10 +367,22 @@ def test_custom_route_failover_mid_tool_turn_cursor() -> None:
             time.sleep(0.2)
             out1 = _plain(raw1)
             posts1 = _wait_posts(fv, start1, 3)
-            _check(len(posts1) >= 3, f"turn 1 had K1 attempt + K2 initial + tool continuation: {len(posts1)}", str(posts1))
-            _check(posts1[0]["bearer_label"] == "rr-k1", "turn 1 starts on K1", str(posts1[0]["bearer_label"]))
+            _check(
+                len(posts1) >= 3,
+                f"turn 1 had K1 attempt + K2 initial + tool continuation: {len(posts1)}",
+                str(posts1),
+            )
+            _check(
+                posts1[0]["bearer_label"] == "rr-k1",
+                "turn 1 starts on K1",
+                str(posts1[0]["bearer_label"]),
+            )
             k2_posts = [p for p in posts1 if p["bearer_label"] == "rr-k2"]
-            _check(len(k2_posts) >= 2, f"at least 2 round-trips served by K2 after failover: {len(k2_posts)}", str(posts1))
+            _check(
+                len(k2_posts) >= 2,
+                f"at least 2 round-trips served by K2 after failover: {len(k2_posts)}",
+                str(posts1),
+            )
             _check(
                 posts1[-1]["bearer_label"] == "rr-k2",
                 "final tool continuation of turn 1 stays on K2 (no bounce back to K1)",
@@ -363,9 +394,15 @@ def test_custom_route_failover_mid_tool_turn_cursor() -> None:
                 "every post-failover round-trip of turn 1 is on K2",
                 str([p["bearer_label"] for p in after_k1]),
             )
-            _check("switched to account RR_K2" in out1, "switch notice names promoted key RR_K2", out1)
             _check(
-                all(p["path"] == "/custom/prefix/v1/chat/completions" and p["model"] == "my-custom-model-v2" for p in posts1),
+                "switched to account RR_K2" in out1, "switch notice names promoted key RR_K2", out1
+            )
+            _check(
+                all(
+                    p["path"] == "/custom/prefix/v1/chat/completions"
+                    and p["model"] == "my-custom-model-v2"
+                    for p in posts1
+                ),
                 "path and model unchanged across mid-turn failover",
                 str([(p["path"], p["model"]) for p in posts1]),
             )
@@ -376,17 +413,21 @@ def test_custom_route_failover_mid_tool_turn_cursor() -> None:
             term.send("Enter")
             term.wait_output(b"failover-t2-done", timeout=15)
             posts2 = _wait_posts(fv, start2, 2)
-            _check(len(posts2) >= 2, "turn 2 also makes tool subrequest round-trips", str(len(posts2)))
+            _check(
+                len(posts2) >= 2, "turn 2 also makes tool subrequest round-trips", str(len(posts2))
+            )
             _check(
                 all(p["bearer_label"] == "rr-k3" for p in posts2),
-                f"turn 2 steps from K2 cursor to K3 and holds K3 across tool loop: {[p['bearer_label'] for p in posts2]}",
+                f"turn 2 steps from K2 cursor to K3 and holds K3 across tool loop: "
+                f"{[p['bearer_label'] for p in posts2]}",
                 str(posts2),
             )
         finally:
             _close_term(term)
 
 
-# 2a. Legacy bare account_id: unique match (C, account_id "W2") vs multi-match ("W" shared by A & B).
+# 2a. Legacy bare account_id: unique match (C, account_id "W2") vs multi-match
+# ("W" shared by A & B).
 def test_codex_resume_legacy_bare_account_id_unique_and_shared() -> None:
     home, workdir = harness.make_home()
     workdir_c = home / "work-continue"
@@ -403,23 +444,47 @@ def test_codex_resume_legacy_bare_account_id_unique_and_shared() -> None:
         store = pool_store.read_auth(home)
         store["codex"]["active_account_id"] = key_c
         pool_store.write_auth(home, store)
-        r1 = _run_hax(home, workdir, fake, ["-p", "seed unique session", "--provider=codex"], {"HAX_NO_SESSION": "0"})
+        r1 = _run_hax(
+            home,
+            workdir,
+            fake,
+            ["-p", "seed unique session", "--provider=codex"],
+            {"HAX_NO_SESSION": "0"},
+        )
         harness.expect(r1.returncode == 0, "seed session 1 exits 0", harness.Result(r1, workdir))
 
         store = pool_store.read_auth(home)
         store["codex"]["active_account_id"] = key_a
         pool_store.write_auth(home, store)
-        r2 = _run_hax(home, workdir, fake, ["-p", "seed shared session", "--provider=codex"], {"HAX_NO_SESSION": "0"})
+        r2 = _run_hax(
+            home,
+            workdir,
+            fake,
+            ["-p", "seed shared session", "--provider=codex"],
+            {"HAX_NO_SESSION": "0"},
+        )
         harness.expect(r2.returncode == 0, "seed session 2 exits 0", harness.Result(r2, workdir))
 
-        rc = _run_hax(home, workdir_c, fake, ["-p", "seed continue session", "--provider=codex"], {"HAX_NO_SESSION": "0"})
-        harness.expect(rc.returncode == 0, "seed session in workdir_c exits 0", harness.Result(rc, workdir_c))
+        rc = _run_hax(
+            home,
+            workdir_c,
+            fake,
+            ["-p", "seed continue session", "--provider=codex"],
+            {"HAX_NO_SESSION": "0"},
+        )
+        harness.expect(
+            rc.returncode == 0, "seed session in workdir_c exits 0", harness.Result(rc, workdir_c)
+        )
 
         files_main = _session_files(home)
         # Resolve the two sessions in workdir by their recorded user message.
-        s1_path = next(p for p in files_main if "seed unique session" in p.read_text(encoding="utf-8"))
+        s1_path = next(
+            p for p in files_main if "seed unique session" in p.read_text(encoding="utf-8")
+        )
         s2_candidates = [p for p in files_main if p != s1_path and p.parent == s1_path.parent]
-        _check(len(s2_candidates) == 1, "exactly two session files in main workdir", str(files_main))
+        _check(
+            len(s2_candidates) == 1, "exactly two session files in main workdir", str(files_main)
+        )
         s2_path = s2_candidates[0]
         s1_id = _read_session_records(s1_path)[0]["id"]
         s2_id = _read_session_records(s2_path)[0]["id"]
@@ -443,7 +508,9 @@ def test_codex_resume_legacy_bare_account_id_unique_and_shared() -> None:
             "unique bare account_id W2 resumed on C's access token",
             [p["authorization"] for p in posts_u],
         )
-        _check(all(p["account"] == "W2" for p in posts_u), "chatgpt-account-id header is W2", posts_u)
+        _check(
+            all(p["account"] == "W2" for p in posts_u), "chatgpt-account-id header is W2", posts_u
+        )
         comb_u = ru.stdout + ru.stderr
         _check(
             "session account unavailable" not in comb_u,
@@ -477,11 +544,14 @@ def test_codex_resume_legacy_bare_account_id_unique_and_shared() -> None:
             "multi-match bare W resumes on store default A token (not B)",
             [p["authorization"] for p in posts_m],
         )
-        expected_notice = "codex: session account unavailable — multiple accounts match W; using a@example.com"
+        expected_notice = (
+            "codex: session account unavailable — multiple accounts match W; using a@example.com"
+        )
         comb_m = _plain(rm.stdout + rm.stderr)
         _check(
             comb_m.count(expected_notice) == 1,
-            f"exact disambiguation notice appears exactly once (count={comb_m.count(expected_notice)})",
+            f"exact disambiguation notice appears exactly once "
+            f"(count={comb_m.count(expected_notice)})",
             comb_m,
         )
         _check(
@@ -500,7 +570,9 @@ def test_codex_resume_legacy_bare_account_id_unique_and_shared() -> None:
         )
         _check(rm2.returncode == 0, "shared bare --resume=<id> exits 0", rm2.stderr)
         _check(
-            all(p["authorization"] == f"Bearer {a['access_token']}" for p in _codex_chat_posts(fake)),
+            all(
+                p["authorization"] == f"Bearer {a['access_token']}" for p in _codex_chat_posts(fake)
+            ),
             "--resume=<id> multi-match also serves on A token",
             [p["authorization"] for p in _codex_chat_posts(fake)],
         )
@@ -511,7 +583,8 @@ def test_codex_resume_legacy_bare_account_id_unique_and_shared() -> None:
         )
 
 
-# 2b. D3 MISSING: saved composite pool key not in pool -> fallback per D3, ONE exact mismatch notice,
+# 2b. D3 MISSING: saved composite pool key not in pool -> fallback per D3, ONE
+# exact mismatch notice,
 # next session write records fallback account in selection while NOT hard-pinning fallback and
 # leaving store auth.json byte-unchanged.
 def test_codex_resume_missing_account_fallback_recorded_unpinned() -> None:
@@ -529,7 +602,13 @@ def test_codex_resume_missing_account_fallback_recorded_unpinned() -> None:
         store = pool_store.read_auth(home)
         store["codex"]["active_account_id"] = key_b
         pool_store.write_auth(home, store)
-        r = _run_hax(home, workdir, fake, ["-p", "seed missing target session", "--provider=codex"], {"HAX_NO_SESSION": "0"})
+        r = _run_hax(
+            home,
+            workdir,
+            fake,
+            ["-p", "seed missing target session", "--provider=codex"],
+            {"HAX_NO_SESSION": "0"},
+        )
         harness.expect(r.returncode == 0, "seed session exits 0", harness.Result(r, workdir))
         store["codex"]["active_account_id"] = key_a
         pool_store.write_auth(home, store)
@@ -554,7 +633,10 @@ def test_codex_resume_missing_account_fallback_recorded_unpinned() -> None:
         posts = _codex_chat_posts(fake)
         _check(len(posts) >= 1, "fallback resume sent chat posts", fake.requests)
         _check(
-            all(p["authorization"] == f"Bearer {a['access_token']}" and p["account"] == "WA-1" for p in posts),
+            all(
+                p["authorization"] == f"Bearer {a['access_token']}" and p["account"] == "WA-1"
+                for p in posts
+            ),
             "fallback resume serves on store default A (WA-1), never missing key",
             [(p["authorization"], p["account"]) for p in posts],
         )
@@ -565,16 +647,24 @@ def test_codex_resume_missing_account_fallback_recorded_unpinned() -> None:
             f"exact MISSING notice emitted once (count={comb.count(expected_notice)})",
             comb,
         )
-        _check(store_path.read_bytes() == store_before, "auth.json byte-unchanged by D3 MISSING fallback")
+        _check(
+            store_path.read_bytes() == store_before,
+            "auth.json byte-unchanged by D3 MISSING fallback",
+        )
         recorded_after = _last_recorded_account(sfile)
         _check(
             recorded_after in (key_a, "WA-1"),
             f"next session write records fallback account in selection (got {recorded_after!r})",
             str(_read_session_records(sfile)[-3:]),
         )
-        _check(recorded_after != gone_key, "session no longer records missing account", str(recorded_after))
+        _check(
+            recorded_after != gone_key,
+            "session no longer records missing account",
+            str(recorded_after),
+        )
 
-        # Binary proof fallback binding is NOT hard-pinned: interactive resume of the updated session
+        # Binary proof fallback binding is NOT hard-pinned: interactive resume of
+        # the updated session
         # followed by /accounts list shows no `pinned` marker.
         term = harness.Terminal(
             "",
@@ -608,11 +698,11 @@ def _run_slash_lines(term: harness.Terminal, cmd: str, expect: str) -> tuple[lis
 
 
 # 2c. D3 TEMP_UNAVAILABLE: exact full error, NO fallback adopted, session & store untouched, and
-# after FakeCodex recovers a later -c resume starts on ORIGINAL saved B (Bearer == refreshed B token).
+# after FakeCodex recovers a later -c resume starts on ORIGINAL saved B
+# (Bearer == refreshed B token).
 def test_codex_resume_temp_unavailable_fail_closed_and_recovers() -> None:
     home, workdir = harness.make_home()
     a = _codex_row("a@example.com", "W-A", "rt-TA")
-    b = _codex_row("b@example.com", "W-B", "rt-TB", exp=1000)  # expired access -> must refresh
     c = _codex_row("c@example.com", "W-C", "rt-TC")
     key_a = _pool_key("a@example.com", "W-A")
     key_b = _pool_key("b@example.com", "W-B")
@@ -624,7 +714,13 @@ def test_codex_resume_temp_unavailable_fail_closed_and_recovers() -> None:
         store = pool_store.read_auth(home)
         store["codex"]["active_account_id"] = key_b
         pool_store.write_auth(home, store)
-        r = _run_hax(home, workdir, fake, ["-p", "seed temp unavailable session", "--provider=codex"], {"HAX_NO_SESSION": "0"})
+        r = _run_hax(
+            home,
+            workdir,
+            fake,
+            ["-p", "seed temp unavailable session", "--provider=codex"],
+            {"HAX_NO_SESSION": "0"},
+        )
         harness.expect(r.returncode == 0, "seed session on B exits 0", harness.Result(r, workdir))
 
         store_path = home / "state" / "hax" / "auth.json"
@@ -639,7 +735,10 @@ def test_codex_resume_temp_unavailable_fail_closed_and_recovers() -> None:
         _check(len(files) == 1, "one session recorded for temp-unavailable test", str(files))
         sfile = files[0]
         sid = _read_session_records(sfile)[0]["id"]
-        _check(_read_session_records(sfile)[0].get("account") == key_b, "session saved account is B composite key")
+        _check(
+            _read_session_records(sfile)[0].get("account") == key_b,
+            "session saved account is B composite key",
+        )
         session_before = sfile.read_bytes()
         store_before = store_path.read_bytes()
 
@@ -647,7 +746,9 @@ def test_codex_resume_temp_unavailable_fail_closed_and_recovers() -> None:
         fake.token_payload = {"error": "internal_error"}
         fake.requests.clear()
 
-        exact_err = f"cannot resume saved account {key_b}: temporarily unavailable — retry resume later"
+        exact_err = (
+            f"cannot resume saved account {key_b}: temporarily unavailable — retry resume later"
+        )
 
         # Interactive startup --resume=<id> path fails closed on stderr.
         r_int = _run_hax(
@@ -657,11 +758,22 @@ def test_codex_resume_temp_unavailable_fail_closed_and_recovers() -> None:
             ["--resume=" + sid, "--provider=codex"],
             {"HAX_NO_SESSION": "0"},
         )
-        _check(r_int.returncode == 1, "interactive --resume exits 1 on TEMP_UNAVAILABLE", (r_int.returncode, r_int.stderr))
+        _check(
+            r_int.returncode == 1,
+            "interactive --resume exits 1 on TEMP_UNAVAILABLE",
+            (r_int.returncode, r_int.stderr),
+        )
         comb_int = _plain(r_int.stdout + r_int.stderr)
-        _check(comb_int.count(exact_err) == 1, "exact TEMP_UNAVAILABLE error string on stderr once", comb_int)
-        _check("switched to account" not in comb_int and "session account unavailable" not in comb_int,
-               "no fallback or switch notice emitted", comb_int)
+        _check(
+            comb_int.count(exact_err) == 1,
+            "exact TEMP_UNAVAILABLE error string on stderr once",
+            comb_int,
+        )
+        _check(
+            "switched to account" not in comb_int and "session account unavailable" not in comb_int,
+            "no fallback or switch notice emitted",
+            comb_int,
+        )
 
         # Oneshot -c path also fails closed with exact error and zero chat requests.
         r_c = _run_hax(
@@ -671,12 +783,29 @@ def test_codex_resume_temp_unavailable_fail_closed_and_recovers() -> None:
             ["-c", "-p", "must not run while down", "--provider=codex"],
             {"HAX_NO_SESSION": "0"},
         )
-        _check(r_c.returncode == 1, "oneshot -c exits 1 on TEMP_UNAVAILABLE", (r_c.returncode, r_c.stderr))
+        _check(
+            r_c.returncode == 1,
+            "oneshot -c exits 1 on TEMP_UNAVAILABLE",
+            (r_c.returncode, r_c.stderr),
+        )
         comb_c = _plain(r_c.stdout + r_c.stderr)
-        _check(comb_c.count(exact_err) == 1, "exact TEMP_UNAVAILABLE error string on -c stderr once", comb_c)
-        _check(len(_codex_chat_posts(fake)) == 0, "ZERO chat requests sent on A, B, or C during outage", _codex_chat_posts(fake))
-        _check(sfile.read_bytes() == session_before, "session JSONL untouched after fail-closed resume")
-        _check(store_path.read_bytes() == store_before, "auth.json byte-unchanged by transient failure (no needs_relogin)")
+        _check(
+            comb_c.count(exact_err) == 1,
+            "exact TEMP_UNAVAILABLE error string on -c stderr once",
+            comb_c,
+        )
+        _check(
+            len(_codex_chat_posts(fake)) == 0,
+            "ZERO chat requests sent on A, B, or C during outage",
+            _codex_chat_posts(fake),
+        )
+        _check(
+            sfile.read_bytes() == session_before, "session JSONL untouched after fail-closed resume"
+        )
+        _check(
+            store_path.read_bytes() == store_before,
+            "auth.json byte-unchanged by transient failure (no needs_relogin)",
+        )
 
         # Recovery: token endpoint returns 200 with a fresh non-expired B access token.
         b_new_tok = fake_codex.jwt_for("b@example.com", "W-B", exp=int(time.time()) + 3600)
@@ -699,8 +828,10 @@ def test_codex_resume_temp_unavailable_fail_closed_and_recovers() -> None:
         posts_rec = _codex_chat_posts(fake)
         _check(len(posts_rec) >= 1, "recovered resume sent chat requests", fake.requests)
         _check(
-            posts_rec[0]["authorization"] == f"Bearer {b_new_tok}" and posts_rec[0]["account"] == "W-B",
-            f"recovered resume starts on ORIGINAL saved B with refreshed token, not store default A: {posts_rec[0]}",
+            posts_rec[0]["authorization"] == f"Bearer {b_new_tok}"
+            and posts_rec[0]["account"] == "W-B",
+            f"recovered resume starts on ORIGINAL saved B with refreshed token, "
+            f"not store default A: {posts_rec[0]}",
             posts_rec[0],
         )
         _check(
@@ -709,7 +840,8 @@ def test_codex_resume_temp_unavailable_fail_closed_and_recovers() -> None:
         )
 
 
-# 3. Codex /accounts pin hard pin does NOT survive process restart (store active_account_id stays A).
+# 3. Codex /accounts pin hard pin does NOT survive process restart (store
+# active_account_id stays A).
 def test_codex_hard_pin_not_restored_on_restart() -> None:
     home, workdir = harness.make_home()
     a = _codex_row("a@example.com", "W-A", "rt-PA")
@@ -725,18 +857,28 @@ def test_codex_hard_pin_not_restored_on_restart() -> None:
             term1.wait_for("❯", timeout=15)
             _run_slash(term1, "/accounts pin b@example.com", "pinned to account")
             out_list1 = _run_slash(term1, "/accounts list", "W-B")
-            _check("pinned" in out_list1, "REPL 1 shows pinned marker after /accounts pin", out_list1)
+            _check(
+                "pinned" in out_list1, "REPL 1 shows pinned marker after /accounts pin", out_list1
+            )
             fake.requests.clear()
             _prompt(term1, "pinned B prompt before restart")
             posts1 = _codex_chat_posts(fake)
-            _check(len(posts1) == 1 and posts1[0]["account"] == "W-B" and posts1[0]["authorization"] == f"Bearer {b['access_token']}",
-                   "REPL 1 prompt served by pinned account B", posts1)
+            _check(
+                len(posts1) == 1
+                and posts1[0]["account"] == "W-B"
+                and posts1[0]["authorization"] == f"Bearer {b['access_token']}",
+                "REPL 1 prompt served by pinned account B",
+                posts1,
+            )
             term1.send("C-d")
             time.sleep(0.3)
         finally:
             _close_term(term1)
 
-        _check(pool_store.active_account_id(home, "codex") == key_a, "pin did not rewrite store active_account_id")
+        _check(
+            pool_store.active_account_id(home, "codex") == key_a,
+            "pin did not rewrite store active_account_id",
+        )
 
         term2 = harness.Terminal("", home=home, workdir=workdir, extra_env=env, size=(180, 50))
         try:
@@ -746,13 +888,21 @@ def test_codex_hard_pin_not_restored_on_restart() -> None:
             term2.send("Enter")
             time.sleep(0.6)
             scr = term2.screen()
-            _check("— pinned" not in scr and "pinned" not in _plain(scr).replace("/accounts pin", ""),
-                   "REPL 2 /accounts list shows NO pinned marker after restart", scr)
+            _check(
+                "— pinned" not in scr and "pinned" not in _plain(scr).replace("/accounts pin", ""),
+                "REPL 2 /accounts list shows NO pinned marker after restart",
+                scr,
+            )
             fake.requests.clear()
             _prompt(term2, "unpinned prompt after restart")
             posts2 = _codex_chat_posts(fake)
-            _check(len(posts2) == 1 and posts2[0]["account"] == "W-A" and posts2[0]["authorization"] == f"Bearer {a['access_token']}",
-                   "REPL 2 serves store default A (hard pin not restored)", posts2)
+            _check(
+                len(posts2) == 1
+                and posts2[0]["account"] == "W-A"
+                and posts2[0]["authorization"] == f"Bearer {a['access_token']}",
+                "REPL 2 serves store default A (hard pin not restored)",
+                posts2,
+            )
         finally:
             _close_term(term2)
 
@@ -780,7 +930,9 @@ def test_logout_codex_direct_active_only_revoke_promote_live() -> None:
         store_snap = pool_store.read_auth(home)
         b_snap = copy.deepcopy(store_snap["codex"]["accounts"][1])
         c_snap = copy.deepcopy(store_snap["codex"]["accounts"][2])
-        _check(b_snap["account_id"] == "W-LB" and c_snap["account_id"] == "W-LC", "row order sanity")
+        _check(
+            b_snap["account_id"] == "W-LB" and c_snap["account_id"] == "W-LC", "row order sanity"
+        )
 
         env = _codex_env(home, fake, {"HAX_NO_SESSION": "1", "HAX_MOCK_SCRIPT": ""})
         term = harness.Terminal("", home=home, workdir=workdir, extra_env=env, size=(200, 50))
@@ -794,43 +946,87 @@ def test_logout_codex_direct_active_only_revoke_promote_live() -> None:
             raw_logout = term.wait_output(b"logged out of", timeout=15)
             time.sleep(0.3)
             out_logout = _plain(raw_logout)
-            _check("log out of codex" not in out_logout and "Log out of" not in out_logout,
-                   "direct /logout codex bypasses confirmation picker", out_logout)
-            _check("logged out of" in out_logout, "logout confirmation note shown on pane", out_logout)
+            _check(
+                "log out of codex" not in out_logout and "Log out of" not in out_logout,
+                "direct /logout codex bypasses confirmation picker",
+                out_logout,
+            )
+            _check(
+                "logged out of" in out_logout, "logout confirmation note shown on pane", out_logout
+            )
 
             after = pool_store.read_auth(home)
             remaining = after["codex"]["accounts"]
             keys_after = {pool_store.row_pool_key(r) for r in remaining}
-            _check(keys_after == {key_b, key_c}, f"pool now has exactly B and C pool keys: {keys_after}", str(keys_after))
+            _check(
+                keys_after == {key_b, key_c},
+                f"pool now has exactly B and C pool keys: {keys_after}",
+                str(keys_after),
+            )
             by_acct = {r["account_id"]: r for r in remaining}
-            _check(by_acct["W-LB"] == b_snap and by_acct["W-LC"] == c_snap, "sibling rows B and C dicts unchanged")
-            _check(after.get("openai-test-sentinel") == sentinel, "non-codex sentinel entry preserved")
-            _check(after["codex"].get("active_account_id") == key_b,
-                   f"active_account_id promoted to B's pool key (got {after['codex'].get('active_account_id')!r})")
+            _check(
+                by_acct["W-LB"] == b_snap and by_acct["W-LC"] == c_snap,
+                "sibling rows B and C dicts unchanged",
+            )
+            _check(
+                after.get("openai-test-sentinel") == sentinel, "non-codex sentinel entry preserved"
+            )
+            _check(
+                after["codex"].get("active_account_id") == key_b,
+                f"active_account_id promoted to B's pool key "
+                f"(got {after['codex'].get('active_account_id')!r})",
+            )
             _check(stat.S_IMODE(auth_path.stat().st_mode) == 0o600, "auth.json mode is 0600")
 
-            revokes = [r for r in fake.requests if r["method"] == "POST" and str(r["path"]).startswith("/oauth/revoke")]
-            _check(len(revokes) == 1, f"exactly ONE /oauth/revoke POST to FakeCodex (got {len(revokes)})", revokes)
+            revokes = [
+                r
+                for r in fake.requests
+                if r["method"] == "POST" and str(r["path"]).startswith("/oauth/revoke")
+            ]
+            _check(
+                len(revokes) == 1,
+                f"exactly ONE /oauth/revoke POST to FakeCodex (got {len(revokes)})",
+                revokes,
+            )
             rbody = json.loads(revokes[0]["body"])
-            _check(rbody.get("token") == "rt-log-A" and rbody.get("token_type_hint") == "refresh_token",
-                   "revoke request carries removed account A's refresh token and refresh_token hint", rbody)
-            _check(fake._refresh_tokens.get("rt-log-A", {}).get("revoked") is True, "FakeCodex marked rt-log-A revoked")
-            _check(fake._refresh_tokens.get("rt-log-B", {}).get("revoked") is False, "B refresh token NOT revoked")
-            _check(fake._refresh_tokens.get("rt-log-C", {}).get("revoked") is False, "C refresh token NOT revoked")
+            _check(
+                rbody.get("token") == "rt-log-A"
+                and rbody.get("token_type_hint") == "refresh_token",
+                "revoke request carries removed account A's refresh token and refresh_token hint",
+                rbody,
+            )
+            _check(
+                fake._refresh_tokens.get("rt-log-A", {}).get("revoked") is True,
+                "FakeCodex marked rt-log-A revoked",
+            )
+            _check(
+                fake._refresh_tokens.get("rt-log-B", {}).get("revoked") is False,
+                "B refresh token NOT revoked",
+            )
+            _check(
+                fake._refresh_tokens.get("rt-log-C", {}).get("revoked") is False,
+                "C refresh token NOT revoked",
+            )
 
             # Promoted account B visible on pane list and used live by subsequent prompt.
-            term2_lines, scr_after = _run_slash_lines(term, "/accounts list", "b@example.com")
+            term2_lines, _scr_after = _run_slash_lines(term, "/accounts list", "b@example.com")
             list_text = "\n".join(term2_lines)
-            _check("b@example.com" in list_text and "— active" in list_text,
-                   "pane /accounts list shows promoted B active and names promoted account", list_text)
+            _check(
+                "b@example.com" in list_text and "— active" in list_text,
+                "pane /accounts list shows promoted B active and names promoted account",
+                list_text,
+            )
             _check("a@example.com" not in list_text, "removed A no longer listed", list_text)
 
             fake.requests.clear()
             _prompt(term, "live prompt after logout")
             live_posts = _codex_chat_posts(fake)
             _check(
-                len(live_posts) == 1 and live_posts[0]["account"] == "W-LB" and live_posts[0]["authorization"] == f"Bearer {b['access_token']}",
-                "live session subsequent prompt served by promoted account B (Bearer + account header)",
+                len(live_posts) == 1
+                and live_posts[0]["account"] == "W-LB"
+                and live_posts[0]["authorization"] == f"Bearer {b['access_token']}",
+                "live session subsequent prompt served by promoted account B "
+                "(Bearer + account header)",
                 live_posts,
             )
         finally:
@@ -847,9 +1043,45 @@ def test_usage_targets_failover_serving_account_not_store_default() -> None:
 
     with fake_codex.FakeCodex(home, mode=f"failover:W-UA:{QUOTA_MARKER}") as fake:
         fake.seed_codex_pool(home, [a, b, c], active=key_a)
-        fake.usage_overrides["W-UA"] = (200, {"plan_type": "alpha-plan-only", "rate_limit": {"primary_window": {"used_percent": 5, "reset_at": 1893456000, "limit_window_seconds": 604800}}})
-        fake.usage_overrides["W-UB"] = (200, {"plan_type": "beta-pro-plan-only", "rate_limit": {"primary_window": {"used_percent": 7, "reset_at": 1893456000, "limit_window_seconds": 604800}}})
-        fake.usage_overrides["W-UC"] = (200, {"plan_type": "gamma-plan-only", "rate_limit": {"primary_window": {"used_percent": 9, "reset_at": 1893456000, "limit_window_seconds": 604800}}})
+        fake.usage_overrides["W-UA"] = (
+            200,
+            {
+                "plan_type": "alpha-plan-only",
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 5,
+                        "reset_at": 1893456000,
+                        "limit_window_seconds": 604800,
+                    }
+                },
+            },
+        )
+        fake.usage_overrides["W-UB"] = (
+            200,
+            {
+                "plan_type": "beta-pro-plan-only",
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 7,
+                        "reset_at": 1893456000,
+                        "limit_window_seconds": 604800,
+                    }
+                },
+            },
+        )
+        fake.usage_overrides["W-UC"] = (
+            200,
+            {
+                "plan_type": "gamma-plan-only",
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 9,
+                        "reset_at": 1893456000,
+                        "limit_window_seconds": 604800,
+                    }
+                },
+            },
+        )
 
         env = _codex_env(home, fake, {"HAX_NO_SESSION": "1", "HAX_MOCK_SCRIPT": ""})
         term = harness.Terminal("", home=home, workdir=workdir, extra_env=env, size=(200, 50))
@@ -857,15 +1089,22 @@ def test_usage_targets_failover_serving_account_not_store_default() -> None:
             term.wait_for("❯", timeout=15)
             _prompt(term, "fail over from A to B", reply="Hello")
             chat = _codex_chat_posts(fake)
-            _check([p["account"] for p in chat[:2]] == ["W-UA", "W-UB"],
-                   f"chat failed over from A to B (accounts={[p['account'] for p in chat]})", chat)
-            _check(pool_store.active_account_id(home, "codex") == key_a,
-                   "store active_account_id still A after failover to B")
+            _check(
+                [p["account"] for p in chat[:2]] == ["W-UA", "W-UB"],
+                f"chat failed over from A to B (accounts={[p['account'] for p in chat]})",
+                chat,
+            )
+            _check(
+                pool_store.active_account_id(home, "codex") == key_a,
+                "store active_account_id still A after failover to B",
+            )
 
             def usage_gets() -> list[dict[str, Any]]:
                 return [
-                    r for r in fake.requests
-                    if r.get("method") == "GET" and str(r.get("path", "")).startswith("/backend-api/wham/usage")
+                    r
+                    for r in fake.requests
+                    if r.get("method") == "GET"
+                    and str(r.get("path", "")).startswith("/backend-api/wham/usage")
                 ]
 
             n_u_before = len(usage_gets())
@@ -877,16 +1116,42 @@ def test_usage_targets_failover_serving_account_not_store_default() -> None:
             text_u = _plain(raw_u)
 
             new_usage = usage_gets()[n_u_before:]
-            _check(len(new_usage) == 1, f"/usage made exactly ONE usage GET (got {len(new_usage)})", new_usage)
+            _check(
+                len(new_usage) == 1,
+                f"/usage made exactly ONE usage GET (got {len(new_usage)})",
+                new_usage,
+            )
             u_req = new_usage[0]
-            _check(u_req["authorization"] == f"Bearer {b['access_token']}",
-                   "usage GET Authorization header is B's token, not A's", u_req["authorization"])
-            _check(u_req["account"] == "W-UB", "usage GET chatgpt-account-id header is W-UB", u_req["account"])
-            _check("beta-user@example.com" in text_u and "beta-pro-plan-only" in text_u,
-                   "pane /usage shows B's email label and B's plan", text_u)
-            for forbidden in ("alpha-plan-only", "gamma-plan-only", "alpha-user@example.com", "gamma-user@example.com"):
-                _check(forbidden not in text_u, f"/usage output does NOT contain other account's {forbidden!r}", text_u)
-            _check(pool_store.active_account_id(home, "codex") == key_a, "store active_account_id still A after /usage")
+            _check(
+                u_req["authorization"] == f"Bearer {b['access_token']}",
+                "usage GET Authorization header is B's token, not A's",
+                u_req["authorization"],
+            )
+            _check(
+                u_req["account"] == "W-UB",
+                "usage GET chatgpt-account-id header is W-UB",
+                u_req["account"],
+            )
+            _check(
+                "beta-user@example.com" in text_u and "beta-pro-plan-only" in text_u,
+                "pane /usage shows B's email label and B's plan",
+                text_u,
+            )
+            for forbidden in (
+                "alpha-plan-only",
+                "gamma-plan-only",
+                "alpha-user@example.com",
+                "gamma-user@example.com",
+            ):
+                _check(
+                    forbidden not in text_u,
+                    f"/usage output does NOT contain other account's {forbidden!r}",
+                    text_u,
+                )
+            _check(
+                pool_store.active_account_id(home, "codex") == key_a,
+                "store active_account_id still A after /usage",
+            )
         finally:
             _close_term(term)
 
@@ -922,24 +1187,48 @@ def test_usage_needs_relogin_hard_pinned_error_names_account() -> None:
             scr = _plain(term.screen())
 
             expected_msg = (
-                "codex: account a@example.com (W-UA) session expired — refresh rejected (login required); "
+                "codex: account a@example.com (W-UA) session expired — refresh "
+                "rejected (login required); "
                 "run /accounts add to re-login or /accounts unpin to allow another account"
             )
-            _check(expected_msg in scr, "pane shows exact relogin_rejected_message for account A", scr)
-            _check("switched to account" not in scr, "hard-pinned /usage rejection never switches to B", scr)
+            _check(
+                expected_msg in scr, "pane shows exact relogin_rejected_message for account A", scr
+            )
+            _check(
+                "switched to account" not in scr,
+                "hard-pinned /usage rejection never switches to B",
+                scr,
+            )
 
-            usage_reqs = [r for r in fake.requests if str(r.get("path", "")).startswith("/backend-api/wham/usage")]
-            _check(all(r["account"] == "W-UA" for r in usage_reqs) and usage_reqs,
-                   "no /usage request ever carried B's account id", usage_reqs)
+            usage_reqs = [
+                r
+                for r in fake.requests
+                if str(r.get("path", "")).startswith("/backend-api/wham/usage")
+            ]
+            _check(
+                all(r["account"] == "W-UA" for r in usage_reqs) and usage_reqs,
+                "no /usage request ever carried B's account id",
+                usage_reqs,
+            )
             chat_posts = _codex_chat_posts(fake)
-            _check(all(p["account"] != "W-UB" for p in chat_posts), "no chat request went to B", chat_posts)
+            _check(
+                all(p["account"] != "W-UB" for p in chat_posts),
+                "no chat request went to B",
+                chat_posts,
+            )
 
             accounts_after = pool_store.accounts(home, "codex")
             a_after = next(r for r in accounts_after if r["account_id"] == "W-UA")
             b_after = next(r for r in accounts_after if r["account_id"] == "W-UB")
-            _check(a_after.get("needs_relogin") is True, "account A persisted needs_relogin=True in auth.json")
+            _check(
+                a_after.get("needs_relogin") is True,
+                "account A persisted needs_relogin=True in auth.json",
+            )
             _check(b_after == b_before, "healthy account B row unchanged by A's rejected refresh")
-            _check(pool_store.active_account_id(home, "codex") == key_a, "store active_account_id stays A")
+            _check(
+                pool_store.active_account_id(home, "codex") == key_a,
+                "store active_account_id stays A",
+            )
         finally:
             _close_term(term)
 
@@ -968,7 +1257,12 @@ def test_codex_multiprocess_five_oneshot_store_consistent() -> None:
             for i in range(5):
                 procs.append(
                     subprocess.Popen(
-                        [str(harness.hax_binary()), "-p", f"concurrent prompt {i}", "--provider=codex"],
+                        [
+                            str(harness.hax_binary()),
+                            "-p",
+                            f"concurrent prompt {i}",
+                            "--provider=codex",
+                        ],
                         cwd=workdir,
                         env=env,
                         stdin=subprocess.DEVNULL,
@@ -993,14 +1287,26 @@ def test_codex_multiprocess_five_oneshot_store_consistent() -> None:
             _check(rc == 0, f"process {idx} exited 0 (rc={rc})", f"stdout={out}\nstderr={err}")
             _check("Hello" in out, f"process {idx} printed FakeCodex reply", out)
 
-        token_posts = [r for r in fake.requests if r["method"] == "POST" and str(r["path"]).startswith("/oauth/token")]
-        _check(len(token_posts) == 0, f"ZERO /oauth/token refresh calls for non-expired tokens (got {len(token_posts)})", token_posts)
+        token_posts = [
+            r
+            for r in fake.requests
+            if r["method"] == "POST" and str(r["path"]).startswith("/oauth/token")
+        ]
+        _check(
+            len(token_posts) == 0,
+            f"ZERO /oauth/token refresh calls for non-expired tokens (got {len(token_posts)})",
+            token_posts,
+        )
 
         chat = _codex_chat_posts(fake)
-        _check(len(chat) >= 5, f"at least 5 chat POSTs reached FakeCodex (got {len(chat)})", len(chat))
+        _check(
+            len(chat) >= 5, f"at least 5 chat POSTs reached FakeCodex (got {len(chat)})", len(chat)
+        )
         for p in chat:
             acct = p["account"]
-            _check(acct in expected_tokens, f"chatgpt-account-id {acct!r} belongs to seeded pool", chat)
+            _check(
+                acct in expected_tokens, f"chatgpt-account-id {acct!r} belongs to seeded pool", chat
+            )
             _check(
                 p["authorization"] == f"Bearer {expected_tokens[acct]}",
                 f"request Authorization Bearer matches account {acct} token (consistent pair)",
@@ -1008,14 +1314,24 @@ def test_codex_multiprocess_five_oneshot_store_consistent() -> None:
             )
 
         raw_after = auth_path.read_bytes()
-        _check(stat.S_IMODE(auth_path.stat().st_mode) == 0o600, "auth.json mode remains 0600 after 5 concurrent processes")
+        _check(
+            stat.S_IMODE(auth_path.stat().st_mode) == 0o600,
+            "auth.json mode remains 0600 after 5 concurrent processes",
+        )
         after_json = json.loads(raw_after.decode("utf-8"))
         after_accounts = after_json["codex"]["accounts"]
-        _check({pool_store.row_pool_key(r) for r in after_accounts} == orig_keys,
-               "all exact original 3 pool keys still present in auth.json", after_accounts)
+        _check(
+            {pool_store.row_pool_key(r) for r in after_accounts} == orig_keys,
+            "all exact original 3 pool keys still present in auth.json",
+            after_accounts,
+        )
         by_acct_after = {r["account_id"]: r for r in after_accounts}
         for acct, snap in orig_rows.items():
-            _check(by_acct_after[acct] == snap, f"account row {acct} fields not clobbered by concurrent runs", by_acct_after[acct])
+            _check(
+                by_acct_after[acct] == snap,
+                f"account row {acct} fields not clobbered by concurrent runs",
+                by_acct_after[acct],
+            )
         _check(after_json["codex"]["active_account_id"] == key_a, "active_account_id unchanged")
 
 

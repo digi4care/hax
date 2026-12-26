@@ -248,8 +248,7 @@ static int error_code_allowed(const char *const *allow, const char *body)
     return found;
 }
 
-int pool_classifier_match(const struct pool_classifier_profile *profile,
-                          const char *header_name,
+int pool_classifier_match(const struct pool_classifier_profile *profile, const char *header_name,
                           const struct http_quota_evidence *evidence)
 {
     if (!profile || !evidence)
@@ -277,9 +276,8 @@ int pool_classifier_match(const struct pool_classifier_profile *profile,
     return error_code_allowed(profile->error_codes, evidence->error_body);
 }
 
-int pool_allowlist_quota_match(const char *marker_header,
-                               const struct pool_header_marker *markers, size_t nmarkers,
-                               const char *const *error_codes,
+int pool_allowlist_quota_match(const char *marker_header, const struct pool_header_marker *markers,
+                               size_t nmarkers, const char *const *error_codes,
                                const struct http_quota_evidence *evidence)
 {
     if (!evidence || evidence->status != 429 || evidence->died_midstream)

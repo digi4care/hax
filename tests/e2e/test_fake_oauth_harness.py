@@ -18,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 import fake_codex
 import harness
@@ -26,7 +27,7 @@ import pool_store
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 
 
-def _proxy_https_opener(fake: fake_codex.FakeCodex):
+def _proxy_https_opener(fake: fake_codex.FakeCodex) -> urllib.request.OpenerDirector:
     ctx = ssl.create_default_context(cafile=fake.env["SSL_CERT_FILE"])
     proxy = fake.env["https_proxy"]
     return urllib.request.build_opener(
@@ -35,7 +36,9 @@ def _proxy_https_opener(fake: fake_codex.FakeCodex):
     )
 
 
-def _post_form(opener, url: str, params: dict) -> tuple[int, dict | bytes]:
+def _post_form(
+    opener: urllib.request.OpenerDirector, url: str, params: dict[str, Any]
+) -> tuple[int, dict[str, Any] | bytes]:
     body = urllib.parse.urlencode(params).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST")
     try:
@@ -50,7 +53,9 @@ def _post_form(opener, url: str, params: dict) -> tuple[int, dict | bytes]:
             return e.code, raw
 
 
-def _post_json_direct(opener, url: str, obj: dict) -> tuple[int, dict]:
+def _post_json_direct(
+    opener: urllib.request.OpenerDirector, url: str, obj: dict[str, Any]
+) -> tuple[int, dict[str, Any]]:
     req = urllib.request.Request(
         url,
         data=json.dumps(obj).encode("utf-8"),
@@ -93,7 +98,8 @@ def _wait_pool_count(home: Path, expected: int, timeout: float = 8.0) -> None:
             return
         time.sleep(0.1)
     raise harness.ScenarioFailure(
-        f"timed out waiting for codex pool count {expected}; last observed {last} in {pool_store.read_auth(home)!r}"
+        f"timed out waiting for codex pool count {expected}; "
+        f"last observed {last} in {pool_store.read_auth(home)!r}"
     )
 
 
@@ -115,12 +121,12 @@ def test_real_oauth_login_add_1_2_3_and_restart() -> None:
         env = fake.install_fake_browser(bin_dir)
         env.update(env_extra)
 
-        term = harness.Terminal(
-            "", home=home, workdir=workdir, extra_env=env, size=(140, 40)
-        )
+        term = harness.Terminal("", home=home, workdir=workdir, extra_env=env, size=(140, 40))
         try:
             term.wait_for("❯", timeout=10)
-            # /accounts add -> codex_login_run() picker -> Enter chooses browser flow -> fake browser completes.
+
+            # /accounts add -> codex_login_run() picker -> Enter chooses browser
+            # flow -> fake browser completes.
             def _do_add(n: int, email: str) -> None:
                 term.type("/accounts add")
                 term.send("Enter")
@@ -139,7 +145,9 @@ def test_real_oauth_login_add_1_2_3_and_restart() -> None:
                 try:
                     pool_store.assert_pool_invariants(home, n, list_output=rows)
                 except AssertionError as exc:
-                    raise harness.ScenarioFailure(f"after add #{n}: {exc}\nlist output:\n{plain}")
+                    raise harness.ScenarioFailure(
+                        f"after add #{n}: {exc}\nlist output:\n{plain}"
+                    ) from exc
                 harness.expect(
                     email in plain and acct_id in plain,
                     f"step N={n}: expected {email} ({acct_id}) in /accounts list:\n{plain}",
@@ -158,9 +166,7 @@ def test_real_oauth_login_add_1_2_3_and_restart() -> None:
             term.close()
 
         # Binary restart on the same scratch XDG_STATE_HOME must preserve all 3 pool keys and 0600.
-        term2 = harness.Terminal(
-            "", home=home, workdir=workdir, extra_env=env, size=(140, 40)
-        )
+        term2 = harness.Terminal("", home=home, workdir=workdir, extra_env=env, size=(140, 40))
         try:
             term2.wait_for("❯", timeout=10)
             rows, plain = _list_codex_rows(term2)
@@ -186,12 +192,18 @@ def test_stateful_refresh_rotation_replay_and_overrides() -> None:
             {"grant_type": "refresh_token", "refresh_token": rt1, "client_id": CLIENT_ID},
         )
         harness.expect(
-            st == 200 and isinstance(body, dict) and body.get("refresh_token") and body["refresh_token"] != rt1,
+            st == 200
+            and isinstance(body, dict)
+            and bool(body.get("refresh_token"))
+            and body.get("refresh_token") != rt1,
             f"first refresh must rotate rt1: status={st} body={body!r}",
         )
+        assert isinstance(body, dict)
         rt2 = body["refresh_token"]
         harness.expect(
-            len(fake.token_lineage) == 1 and fake.token_lineage[0]["old"] == rt1 and fake.token_lineage[0]["new"] == rt2,
+            len(fake.token_lineage) == 1
+            and fake.token_lineage[0]["old"] == rt1
+            and fake.token_lineage[0]["new"] == rt2,
             f"token lineage recorded: {fake.token_lineage!r}",
         )
 
@@ -202,18 +214,27 @@ def test_stateful_refresh_rotation_replay_and_overrides() -> None:
             {"grant_type": "refresh_token", "refresh_token": rt1, "client_id": CLIENT_ID},
         )
         harness.expect(
-            st_replay == 401 and isinstance(body_replay, dict) and body_replay.get("error") == "refresh_token_reused",
-            f"replay of rotated token must be 401 refresh_token_reused, got {st_replay} {body_replay!r}",
+            st_replay == 401
+            and isinstance(body_replay, dict)
+            and body_replay.get("error") == "refresh_token_reused",
+            f"replay of rotated token must be 401 refresh_token_reused, "
+            f"got {st_replay} {body_replay!r}",
         )
 
         # Never-issued token -> 400 invalid_grant.
         st_unknown, body_unknown = _post_form(
             opener,
             "https://auth.openai.com/oauth/token",
-            {"grant_type": "refresh_token", "refresh_token": "rt-never-issued", "client_id": CLIENT_ID},
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": "rt-never-issued",
+                "client_id": CLIENT_ID,
+            },
         )
         harness.expect(
-            st_unknown == 400 and isinstance(body_unknown, dict) and body_unknown.get("error") == "invalid_grant",
+            st_unknown == 400
+            and isinstance(body_unknown, dict)
+            and body_unknown.get("error") == "invalid_grant",
             f"unknown refresh token must be 400 invalid_grant, got {st_unknown} {body_unknown!r}",
         )
 
@@ -225,7 +246,9 @@ def test_stateful_refresh_rotation_replay_and_overrides() -> None:
             {"grant_type": "refresh_token", "refresh_token": rt2, "client_id": CLIENT_ID},
         )
         raw_ov = body_ov if isinstance(body_ov, bytes) else json.dumps(body_ov).encode()
-        harness.expect(st_ov == 403 and b"WAF" in raw_ov, f"scripted WAF 403 override: {st_ov} {body_ov!r}")
+        harness.expect(
+            st_ov == 403 and b"WAF" in raw_ov, f"scripted WAF 403 override: {st_ov} {body_ov!r}"
+        )
 
         st_rt2, body_rt2 = _post_form(
             opener,
@@ -233,12 +256,14 @@ def test_stateful_refresh_rotation_replay_and_overrides() -> None:
             {"grant_type": "refresh_token", "refresh_token": rt2, "client_id": CLIENT_ID},
         )
         harness.expect(
-            st_rt2 == 200 and isinstance(body_rt2, dict) and body_rt2.get("refresh_token"),
+            st_rt2 == 200 and isinstance(body_rt2, dict) and bool(body_rt2.get("refresh_token")),
             f"rt2 must survive overridden WAF 403 and rotate normally: {st_rt2} {body_rt2!r}",
         )
+        assert isinstance(body_rt2, dict)
         rt3 = body_rt2["refresh_token"]
 
-        # /oauth/revoke (form-encoded, matching real HAX revoker) revokes rt3 server-side in fake state.
+        # /oauth/revoke (form-encoded, matching real HAX revoker) revokes rt3
+        # server-side in fake state.
         fake.revoke_status = 200
         st_rev, _ = _post_form(
             opener,
@@ -270,13 +295,19 @@ def test_device_code_and_authorization_code_pkce_exchange() -> None:
             "https://auth.openai.com/api/accounts/deviceauth/usercode",
             {"client_id": CLIENT_ID},
         )
-        harness.expect(st_u == 200 and "device_auth_id" in user and "user_code" in user, f"usercode: {st_u} {user!r}")
+        harness.expect(
+            st_u == 200 and "device_auth_id" in user and "user_code" in user,
+            f"usercode: {st_u} {user!r}",
+        )
         st_p, poll = _post_json_direct(
             opener,
             "https://auth.openai.com/api/accounts/deviceauth/token",
             {"device_auth_id": user["device_auth_id"], "user_code": user["user_code"]},
         )
-        harness.expect(st_p == 200 and "authorization_code" in poll and "code_verifier" in poll, f"device poll: {st_p} {poll!r}")
+        harness.expect(
+            st_p == 200 and "authorization_code" in poll and "code_verifier" in poll,
+            f"device poll: {st_p} {poll!r}",
+        )
         st_t, tok = _post_form(
             opener,
             "https://auth.openai.com/oauth/token",
@@ -289,29 +320,33 @@ def test_device_code_and_authorization_code_pkce_exchange() -> None:
             },
         )
         harness.expect(
-            st_t == 200 and tok.get("access_token") and tok.get("id_token") and tok.get("refresh_token"),
+            st_t == 200
+            and isinstance(tok, dict)
+            and all(tok.get(k) for k in ("access_token", "id_token", "refresh_token")),
             f"device code exchange: {st_t} {tok!r}",
         )
 
         # Direct authorization_code + S256 PKCE single-use check against fake authorize endpoint.
         verifier = "test-verifier-string-with-enough-entropy-0123456789abcdef"
-        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .decode()
+            .rstrip("=")
+        )
         fake.add_login_identity("pkce.user@example.com", "acct-pkce")
         redir = "http://127.0.0.1:54321/auth/callback"
-        authorize_url = (
-            "https://auth.openai.com/oauth/authorize?"
-            + urllib.parse.urlencode(
-                {
-                    "client_id": CLIENT_ID,
-                    "redirect_uri": redir,
-                    "response_type": "code",
-                    "state": "state-123",
-                    "code_challenge": challenge,
-                    "code_challenge_method": "S256",
-                }
-            )
+        authorize_url = "https://auth.openai.com/oauth/authorize?" + urllib.parse.urlencode(
+            {
+                "client_id": CLIENT_ID,
+                "redirect_uri": redir,
+                "response_type": "code",
+                "state": "state-123",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            }
         )
-        # Follow authorize without allowing external proxy on loopback redirect: inspect 302 directly.
+        # Follow authorize without allowing external proxy on loopback redirect:
+        # inspect 302 directly.
         ctx = ssl.create_default_context(cafile=fake.env["SSL_CERT_FILE"])
         import http.client
 
@@ -323,14 +358,25 @@ def test_device_code_and_authorization_code_pkce_exchange() -> None:
             timeout=10,
         )
         # Use tunnel via proxy explicitly with set_tunnel so no external socket is opened.
-        conn = http.client.HTTPSConnection(proxy_url.hostname, proxy_url.port, context=ctx, timeout=10)
+        assert proxy_url.hostname is not None
+        conn = http.client.HTTPSConnection(
+            proxy_url.hostname, proxy_url.port, context=ctx, timeout=10
+        )
         conn.set_tunnel("auth.openai.com", 443)
-        conn.request("GET", urllib.parse.urlsplit(authorize_url).path + "?" + urllib.parse.urlsplit(authorize_url).query)
+        conn.request(
+            "GET",
+            urllib.parse.urlsplit(authorize_url).path
+            + "?"
+            + urllib.parse.urlsplit(authorize_url).query,
+        )
         resp = conn.getresponse()
         loc = resp.getheader("Location") or ""
         resp.read()
         conn.close()
-        harness.expect(resp.status == 302 and loc.startswith(redir + "?"), f"authorize 302 to loopback: {resp.status} {loc!r}")
+        harness.expect(
+            resp.status == 302 and loc.startswith(redir + "?"),
+            f"authorize 302 to loopback: {resp.status} {loc!r}",
+        )
         qs = urllib.parse.parse_qs(urllib.parse.urlsplit(loc).query)
         code = qs["code"][0]
 
@@ -345,7 +391,10 @@ def test_device_code_and_authorization_code_pkce_exchange() -> None:
                 "client_id": CLIENT_ID,
             },
         )
-        harness.expect(st_pkce == 200 and tok_pkce.get("refresh_token"), f"PKCE exchange: {st_pkce} {tok_pkce!r}")
+        harness.expect(
+            st_pkce == 200 and isinstance(tok_pkce, dict) and bool(tok_pkce.get("refresh_token")),
+            f"PKCE exchange: {st_pkce} {tok_pkce!r}",
+        )
         st_reuse, body_reuse = _post_form(
             opener,
             "https://auth.openai.com/oauth/token",
@@ -357,7 +406,9 @@ def test_device_code_and_authorization_code_pkce_exchange() -> None:
                 "client_id": CLIENT_ID,
             },
         )
-        harness.expect(st_reuse == 400, f"authorization code must be single-use, got {st_reuse} {body_reuse!r}")
+        harness.expect(
+            st_reuse == 400, f"authorization code must be single-use, got {st_reuse} {body_reuse!r}"
+        )
 
 
 harness.main(globals())

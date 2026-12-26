@@ -54,13 +54,16 @@ def test_fresh_empty_codex_survives_recording_and_accounts_add_attaches_provider
             screen_before = _plain(term.screen())
             harness.expect(
                 "no provider" in screen_before,
-                f"expected no-provider banner on fresh unauthenticated codex REPL, got:\n{screen_before}",
+                f"expected no-provider banner on fresh unauthenticated codex REPL, "
+                f"got:\n{screen_before}",
             )
             term.type("/accounts add")
             term.send("Enter")
             _run_fake_oauth_picker(term, email)
             _wait_one = pool_store.pool_keys(home)
-            harness.expect(len(_wait_one) == 1, f"expected 1 stored account after add, got {_wait_one}")
+            harness.expect(
+                len(_wait_one) == 1, f"expected 1 stored account after add, got {_wait_one}"
+            )
             pool_store.assert_pool_invariants(home, 1, expected_keys=set(_wait_one))
 
             # switch_provider attached codex (`switched to codex · no model — use /model`);
@@ -88,13 +91,12 @@ def test_fresh_empty_codex_survives_recording_and_accounts_add_attaches_provider
         posts = [
             r for r in fake.requests if r["method"] == "POST" and "/codex/responses" in r["path"]
         ]
-        harness.expect(
-            bool(posts), f"no model POST hit FakeCodex after attach: {fake.requests!r}"
-        )
+        harness.expect(bool(posts), f"no model POST hit FakeCodex after attach: {fake.requests!r}")
         # Session recording wrote files inside the scratch XDG_STATE_HOME.
         recorded = [p for p in (home / "state").rglob("*.jsonl") if p.is_file()]
         harness.expect(
-            bool(recorded), f"no session jsonl recorded under {home / 'state'} despite HAX_NO_SESSION=0"
+            bool(recorded),
+            f"no session jsonl recorded under {home / 'state'} despite HAX_NO_SESSION=0",
         )
 
 
@@ -168,7 +170,8 @@ def test_oneshot_empty_codex_missing_auth_exits_nonzero() -> None:
     )
     harness.expect(
         proc.returncode != 0,
-        f"expected non-zero exit for -p on unauthenticated codex, got rc={proc.returncode} stderr={proc.stderr!r}",
+        f"expected non-zero exit for -p on unauthenticated codex, "
+        f"got rc={proc.returncode} stderr={proc.stderr!r}",
     )
 
 
@@ -211,9 +214,7 @@ def _run_first_attach_case(
             term.send("Enter")
             term.wait_for(f"logged in as {email}", timeout=20)
             keys = pool_store.pool_keys(home)
-            harness.expect(
-                len(keys) == 1, f"expected 1 stored account after {command}, got {keys}"
-            )
+            harness.expect(len(keys) == 1, f"expected 1 stored account after {command}, got {keys}")
 
             term.wait_for("switched to codex", timeout=15)
             screen_after = _strip_ansi(term.screen())

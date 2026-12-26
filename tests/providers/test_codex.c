@@ -9,7 +9,6 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 
 #include "config.h"
 #include "diag.h"
@@ -22,6 +21,7 @@
 #include "providers/http_provider.h"
 #include "providers/registry.h"
 #include "terminal/interrupt.h"
+#include "transport/http.h"
 
 static void test_empty_success_response(void)
 {

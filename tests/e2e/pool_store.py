@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
+
 import json
 import os
 import re
@@ -7,11 +8,14 @@ import stat
 from pathlib import Path
 from typing import Any
 
+
 def _state_home(home: Path, state_home: Path | None = None) -> Path:
     return state_home if state_home is not None else home / "state"
 
+
 def auth_path(home: Path, state_home: Path | None = None) -> Path:
     return _state_home(home, state_home) / "hax" / "auth.json"
+
 
 def read_auth(home: Path, state_home: Path | None = None) -> dict[str, Any]:
     p = auth_path(home, state_home)
@@ -22,15 +26,21 @@ def read_auth(home: Path, state_home: Path | None = None) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {}
 
+
 def get_pool(home: Path, route: str = "codex", state_home: Path | None = None) -> dict[str, Any]:
     data = read_auth(home, state_home)
     return data.get(route, {})
 
-def accounts(home: Path, route: str = "codex", state_home: Path | None = None) -> list[dict[str, Any]]:
+
+def accounts(
+    home: Path, route: str = "codex", state_home: Path | None = None
+) -> list[dict[str, Any]]:
     return list(get_pool(home, route, state_home).get("accounts", []))
+
 
 def active_account_id(home: Path, route: str = "codex", state_home: Path | None = None) -> Any:
     return get_pool(home, route, state_home).get("active_account_id")
+
 
 def _email_of(a: dict[str, Any], route: str = "codex") -> str:
     """Email for pool-key derivation matching C pool_account_email_json on non-Codex STORE pools."""
@@ -39,7 +49,9 @@ def _email_of(a: dict[str, Any], route: str = "codex") -> str:
         em = a.get("email")
         return em if isinstance(em, str) and em else ""
     try:
-        import base64, json as _j
+        import base64
+        import json as _j
+
         tok = a.get("id_token", "")
         parts = tok.split(".")
         claims = _j.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
@@ -49,7 +61,7 @@ def _email_of(a: dict[str, Any], route: str = "codex") -> str:
 
 
 def encode_pool_key(email: str | None, account_id: str | None) -> str:
-    """Exact Python mirror of C pool_key_encode: '<utf8_byte_len>:<email>|<account_id>' or bare id."""
+    """Mirror C pool_key_encode: '<utf8_byte_len>:<email>|<account_id>' or bare id."""
     em = email or ""
     acct = account_id or ""
     return f"{len(em.encode('utf-8'))}:{em}|{acct}" if em else acct
@@ -57,11 +69,15 @@ def encode_pool_key(email: str | None, account_id: str | None) -> str:
 
 def row_pool_key(a: dict[str, Any], route: str = "codex") -> str:
     email = _email_of(a, route)
-    account_id = (a.get("account_id") or a.get("id") or "") if route != "codex" else a.get("account_id", "")
+    account_id = (
+        (a.get("account_id") or a.get("id") or "") if route != "codex" else a.get("account_id", "")
+    )
     return encode_pool_key(email, account_id)
 
 
-def write_auth(home: Path, data: dict[str, Any], state_home: Path | None = None, mode: int = 0o600) -> Path:
+def write_auth(
+    home: Path, data: dict[str, Any], state_home: Path | None = None, mode: int = 0o600
+) -> Path:
     """Write scratch auth.json atomically (tmp + replace) with 0600 mode; returns path."""
     p = auth_path(home, state_home)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -94,11 +110,16 @@ def write_route_pool(
 def pool_keys(home: Path, route: str = "codex", state_home: Path | None = None) -> list[str]:
     return [row_pool_key(a, route) for a in accounts(home, route, state_home)]
 
-def snapshot_accounts(home: Path, route: str = "codex", state_home: Path | None = None) -> dict[str, Any]:
+
+def snapshot_accounts(
+    home: Path, route: str = "codex", state_home: Path | None = None
+) -> list[dict[str, Any]]:
     import copy
+
     return copy.deepcopy(accounts(home, route, state_home))
 
-def _count_list_output(list_output) -> int | None:
+
+def _count_list_output(list_output: Any) -> int | None:
     if list_output is None:
         return None
     if isinstance(list_output, int):
@@ -118,7 +139,19 @@ def _count_list_output(list_output) -> int | None:
         return cnt
     return None
 
-def assert_pool_invariants(home: Path, expected_count: int, route: str = "codex", list_output=None, expected_keys=None, snapshots=None, check_bindings: bool = True, state_home: Path | None = None, target_index=None, allowed_changed_keys: set[str] | None = None) -> None:
+
+def assert_pool_invariants(
+    home: Path,
+    expected_count: int,
+    route: str = "codex",
+    list_output: Any = None,
+    expected_keys: Any = None,
+    snapshots: Any = None,
+    check_bindings: bool = True,
+    state_home: Path | None = None,
+    target_index: int | None = None,
+    allowed_changed_keys: set[str] | None = None,
+) -> None:
     data = read_auth(home, state_home)
     pool = data.get(route, {})
     accs = pool.get("accounts", [])
@@ -130,7 +163,9 @@ def assert_pool_invariants(home: Path, expected_count: int, route: str = "codex"
     assert all(k for k in keys), "empty pool key"
     assert len(set(keys)) == len(keys), "duplicate pool keys"
     if expected_keys is not None:
-        assert len(keys) == len(expected_keys) and set(keys) == set(expected_keys), f"keys {keys} != {expected_keys}"
+        assert len(keys) == len(expected_keys) and set(keys) == set(expected_keys), (
+            f"keys {keys} != {expected_keys}"
+        )
     p = auth_path(home, state_home)
     mode = stat.S_IMODE(os.stat(p).st_mode)
     assert mode == 0o600, f"auth.json mode {oct(mode)} != 0o600"
@@ -147,7 +182,7 @@ def assert_pool_invariants(home: Path, expected_count: int, route: str = "codex"
                 assert em in list_output, f"email {em} missing from list_output: {list_output!r}"
     if snapshots is not None:
         if isinstance(snapshots, (list, tuple)):
-            snapshots = {i: s for i, s in enumerate(snapshots)}
+            snapshots = dict(enumerate(snapshots))
         # snapshots: dict mapping index or pool_key -> prior account dict
         for key, snap in snapshots.items():
             # resolve index
@@ -173,11 +208,16 @@ def assert_pool_invariants(home: Path, expected_count: int, route: str = "codex"
             for k, v in snap.items():
                 if k in allowed:
                     continue
-                assert json.dumps(cur.get(k), sort_keys=True) == json.dumps(v, sort_keys=True), f"account {idx} field {k} changed"
+                assert json.dumps(cur.get(k), sort_keys=True) == json.dumps(v, sort_keys=True), (
+                    f"account {idx} field {k} changed"
+                )
             else:
                 assert cur == snap, f"sibling account {idx} changed"
 
-def write_hax_config(home: Path, config: dict[str, Any] | str, env: dict[str, str] | None = None) -> Path:
+
+def write_hax_config(
+    home: Path, config: dict[str, Any] | str, env: dict[str, str] | None = None
+) -> Path:
     home = Path(home)
     # Never fall back to ambient XDG_CONFIG_HOME: callers passing scratch `home` must stay isolated.
     xdg = (env or {}).get("XDG_CONFIG_HOME") or str(home / ".config")

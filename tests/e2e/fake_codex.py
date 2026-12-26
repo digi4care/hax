@@ -15,6 +15,7 @@ import subprocess
 import threading
 import urllib.parse
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -148,17 +149,24 @@ class FakeCodex:
         self.vendor_proxy_port = vendor_proxy_port
         self.vendor_proxy_url = None
         self._request_counter = 0
+        self._tool_call_done = False
         self._cert_files()
         self._servers()
 
     # ---- identity queue helpers ----
-    def queue_identities(self, identities: list) -> None:
+    def queue_identities(self, identities: Iterable[tuple[str, str] | dict[str, str]]) -> None:
         self.identity_queue.extend(identities)
 
     def add_login_identity(self, email: str, account_id: str) -> None:
         self.identity_queue.append((email, account_id))
 
-    def register_refresh_token(self, token: str, email: str | None = None, account_id: str | None = None, access_token: str | None = None) -> None:
+    def register_refresh_token(
+        self,
+        token: str,
+        email: str | None = None,
+        account_id: str | None = None,
+        access_token: str | None = None,
+    ) -> None:
         self._refresh_tokens[token] = {
             "email": email or "",
             "account_id": account_id or "",
@@ -216,13 +224,62 @@ class FakeCodex:
         srv_csr = self.dir / "server.csr"
         srv_crt = self.dir / "server.crt"
         ext = self.dir / "server.ext"
-        _openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=hax-test-ca", "-keyout", str(ca_key), "-out", str(ca_crt),
-                 "-addext", "basicConstraints=critical,CA:TRUE",
-                 "-addext", "keyUsage=critical,keyCertSign,cRLSign")
-        _openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=chatgpt.com", "-keyout", str(srv_key), "-out", str(srv_csr))
-        ext.write_text("subjectAltName=DNS:chatgpt.com,DNS:auth.openai.com,DNS:api.openai.com,DNS:api.anthropic.com\n"
-                       "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n")
-        _openssl("x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial", "-days", "1", "-extfile", str(ext), "-out", str(srv_crt))
+        _openssl(
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=hax-test-ca",
+            "-keyout",
+            str(ca_key),
+            "-out",
+            str(ca_crt),
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext",
+            "subjectKeyIdentifier=hash",
+        )
+        _openssl(
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=chatgpt.com",
+            "-keyout",
+            str(srv_key),
+            "-out",
+            str(srv_csr),
+        )
+        ext.write_text(
+            "subjectAltName=DNS:chatgpt.com,DNS:auth.openai.com,DNS:api.openai.com,DNS:api.anthropic.com\n"
+            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth\n"
+            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n"
+        )
+        _openssl(
+            "x509",
+            "-req",
+            "-in",
+            str(srv_csr),
+            "-CA",
+            str(ca_crt),
+            "-CAkey",
+            str(ca_key),
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            str(ext),
+            "-out",
+            str(srv_crt),
+        )
         self.ca_bundle = ca_crt
         self.server_cert = srv_crt
         self.server_key = srv_key
@@ -231,10 +288,10 @@ class FakeCodex:
         fixture = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
+            def log_message(self, format: str, *args: Any) -> None:
                 pass
 
-            def _record(self):
+            def _record(self) -> tuple[dict[str, Any], bytes]:
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 raw = self.rfile.read(length) if length else b""
                 entry = {
@@ -242,8 +299,10 @@ class FakeCodex:
                     "path": self.path,
                     "authorization": self.headers.get("Authorization"),
                     "account": self.headers.get("chatgpt-account-id"),
-                    "session_id": self.headers.get("session-id") or self.headers.get("x-client-request-id"),
-                    "openai_beta": self.headers.get("OpenAI-Beta") or self.headers.get("openai-beta"),
+                    "session_id": self.headers.get("session-id")
+                    or self.headers.get("x-client-request-id"),
+                    "openai_beta": self.headers.get("OpenAI-Beta")
+                    or self.headers.get("openai-beta"),
                     "originator": self.headers.get("originator"),
                     "content_type": self.headers.get("Content-Type"),
                     "body": raw.decode("utf-8", "replace"),
@@ -254,7 +313,7 @@ class FakeCodex:
                 fixture.requests.append(entry)
                 return entry, raw
 
-            def _json(self, status, payload):
+            def _json(self, status: int, payload: Any) -> None:
                 body = json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -262,7 +321,7 @@ class FakeCodex:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _forward_vendor(self, entry, raw):
+            def _forward_vendor(self, entry: dict[str, Any], raw: bytes) -> None:
                 port = fixture.vendor_proxy_port
                 if not port:
                     self.send_error(404)
@@ -272,10 +331,18 @@ class FakeCodex:
                     headers = {}
                     for k, v in self.headers.items():
                         lk = k.lower()
-                        if lk in ("host", "content-length", "connection", "proxy-connection", "transfer-encoding"):
+                        if lk in (
+                            "host",
+                            "content-length",
+                            "connection",
+                            "proxy-connection",
+                            "transfer-encoding",
+                        ):
                             continue
                         headers[k] = v
-                    conn.request(self.command, self.path, body=raw if raw else None, headers=headers)
+                    conn.request(
+                        self.command, self.path, body=raw if raw else None, headers=headers
+                    )
                     resp = conn.getresponse()
                     data = resp.read()
                     self.send_response(resp.status)
@@ -291,7 +358,7 @@ class FakeCodex:
                 except Exception as e:
                     self.send_error(502, str(e))
 
-            def do_GET(self):
+            def do_GET(self) -> None:
                 entry, raw = self._record()
                 path = self.path.split("?", 1)[0]
                 if path.startswith("/oauth/authorize"):
@@ -303,17 +370,47 @@ class FakeCodex:
                         st, payload = fixture.usage_overrides[acct]
                         self._json(st, payload)
                         return
-                    self._json(200, {"plan_type": "plus", "rate_limit": {"primary_window": {"used_percent": 12, "reset_at": 1893456000, "limit_window_seconds": 604800}}})
+                    self._json(
+                        200,
+                        {
+                            "plan_type": "plus",
+                            "rate_limit": {
+                                "primary_window": {
+                                    "used_percent": 12,
+                                    "reset_at": 1893456000,
+                                    "limit_window_seconds": 604800,
+                                }
+                            },
+                        },
+                    )
                     return
                 if path.startswith("/backend-api/codex/models"):
-                    self._json(200, {"models": [{"slug": "gpt-5", "context_window": 100000, "max_context_window": 100000, "description": "fake codex model"}, {"slug": "fake-codex-m2", "context_window": 100000, "max_context_window": 100000, "description": "fake codex model 2"}]})
+                    self._json(
+                        200,
+                        {
+                            "models": [
+                                {
+                                    "slug": "gpt-5",
+                                    "context_window": 100000,
+                                    "max_context_window": 100000,
+                                    "description": "fake codex model",
+                                },
+                                {
+                                    "slug": "fake-codex-m2",
+                                    "context_window": 100000,
+                                    "max_context_window": 100000,
+                                    "description": "fake codex model 2",
+                                },
+                            ]
+                        },
+                    )
                     return
                 if path in VENDOR_PATHS:
                     self._forward_vendor(entry, raw)
                     return
                 self.send_error(404)
 
-            def do_POST(self):
+            def do_POST(self) -> None:
                 entry, raw = self._record()
                 path = self.path.split("?", 1)[0]
                 ct = self.headers.get("Content-Type", "")
@@ -336,8 +433,20 @@ class FakeCodex:
                     email, account_id = fixture._next_identity()
                     daid = "dev-" + uuid.uuid4().hex[:8]
                     ucode = "ABCD-EFGH"
-                    fixture._device_sessions[daid] = {"email": email, "account_id": account_id, "user_code": ucode}
-                    self._json(200, {"device_auth_id": daid, "user_code": ucode, "usercode": ucode, "interval": "5"})
+                    fixture._device_sessions[daid] = {
+                        "email": email,
+                        "account_id": account_id,
+                        "user_code": ucode,
+                    }
+                    self._json(
+                        200,
+                        {
+                            "device_auth_id": daid,
+                            "user_code": ucode,
+                            "usercode": ucode,
+                            "interval": "5",
+                        },
+                    )
                     return
                 if path == "/api/accounts/deviceauth/token":
                     try:
@@ -435,6 +544,7 @@ class FakeCodex:
                         return
                     if scen == "slow":
                         import time
+
                         time.sleep(2)
                         self._ok_response()
                         return
@@ -452,7 +562,9 @@ class FakeCodex:
                             return
                     body = (
                         b"event: response.output_text.delta\n"
-                        b'data: {"type":"response.output_text.delta","delta":"' + fixture.response_text.encode() + b'"}\n\n'
+                        b'data: {"type":"response.output_text.delta","delta":"'
+                        + fixture.response_text.encode()
+                        + b'"}\n\n'
                         b"event: response.completed\n"
                         b'data: {"type":"response.completed","response":{"usage":{}}}\n\n'
                     )
@@ -467,7 +579,7 @@ class FakeCodex:
                     return
                 self.send_error(404)
 
-            def _ok_response(self):
+            def _ok_response(self) -> None:
                 body = (
                     b"event: response.output_text.delta\n"
                     b'data: {"type":"response.output_text.delta","delta":"Hello"}\n\n'
@@ -480,10 +592,11 @@ class FakeCodex:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _sse_tool_call(self):
+            def _sse_tool_call(self) -> None:
                 body = (
                     b"event: response.output_item.added\n"
-                    b'data: {"type":"response.output_item.added","item":{"type":"function_call","name":"read","arguments":"{\\"path\\": \\"/tmp/x\\"}"}}\n\n'
+                    b'data: {"type":"response.output_item.added","item":{"type":"function_call",'
+                    b'"name":"read","arguments":"{\\"path\\": \\"/tmp/x\\"}"}}\n\n'
                     b"event: response.completed\n"
                     b'data: {"type":"response.completed","response":{"usage":{}}}\n\n'
                 )
@@ -493,9 +606,12 @@ class FakeCodex:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _sse_midstream(self, after: bool):
+            def _sse_midstream(self, after: bool) -> None:
                 if after:
-                    chunk = b"event: response.output_text.delta\n" b'data: {"type":"response.output_text.delta","delta":"Hi"}\n\n'
+                    chunk = (
+                        b"event: response.output_text.delta\n"
+                        b'data: {"type":"response.output_text.delta","delta":"Hi"}\n\n'
+                    )
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Content-Length", str(len(chunk)))
@@ -506,9 +622,10 @@ class FakeCodex:
                 # before any chunk: 500
                 self._json(500, {"error": {"message": "boom"}})
 
-            def _apply_response_override(self, ov, entry):
+            def _apply_response_override(self, ov: dict[str, Any], entry: dict[str, Any]) -> None:
                 # ov: dict with status, body (str or bytes), headers, delay, drop, etc.
                 import time
+
                 if ov.get("delay"):
                     time.sleep(ov["delay"])
                 if ov.get("drop"):
@@ -534,7 +651,7 @@ class FakeCodex:
                 if body:
                     self.wfile.write(body)
 
-            def _handle_authorize(self, full_path):
+            def _handle_authorize(self, full_path: str) -> None:
                 parsed = urllib.parse.urlparse(full_path)
                 qs = urllib.parse.parse_qs(parsed.query)
                 redirect_uri = qs.get("redirect_uri", [""])[0]
@@ -544,7 +661,11 @@ class FakeCodex:
                 # validate redirect_uri loopback
                 ru = urllib.parse.urlparse(redirect_uri)
                 host = (ru.hostname or "").lower()
-                if ru.scheme != "http" or host not in ("localhost", "127.0.0.1") or ru.path != "/auth/callback":
+                if (
+                    ru.scheme != "http"
+                    or host not in ("localhost", "127.0.0.1")
+                    or ru.path != "/auth/callback"
+                ):
                     self.send_error(400, "bad redirect_uri")
                     return
                 # if queue empty and no default, serve form
@@ -565,15 +686,18 @@ class FakeCodex:
                     "identity": (email, account_id),
                     "used": False,
                 }
-                loc = f"{redirect_uri}?code={urllib.parse.quote(code)}&state={urllib.parse.quote(state)}"
+                loc = (
+                    f"{redirect_uri}?code={urllib.parse.quote(code)}"
+                    f"&state={urllib.parse.quote(state)}"
+                )
                 self.send_response(302)
                 self.send_header("Location", loc)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
-            def _handle_token(self, raw, ct):
+            def _handle_token(self, raw: bytes, ct: str) -> None:
                 fixture.refresh_count += 1
-                params, kind = _parse_body(raw, ct)
+                params, _kind = _parse_body(raw, ct)
                 grant = params.get("grant_type")
                 if grant == "authorization_code":
                     code = params.get("code")
@@ -581,7 +705,10 @@ class FakeCodex:
                     if not rec or rec.get("used"):
                         self._json(400, {"error": "invalid_grant"})
                         return
-                    if params.get("client_id") != rec["client_id"] or params.get("redirect_uri") != rec["redirect_uri"]:
+                    if (
+                        params.get("client_id") != rec["client_id"]
+                        or params.get("redirect_uri") != rec["redirect_uri"]
+                    ):
                         self._json(400, {"error": "invalid_grant"})
                         return
                     verifier = params.get("code_verifier")
@@ -598,16 +725,20 @@ class FakeCodex:
                     fixture.register_refresh_token(rt, email, account_id, None)
                     fixture._issued_refresh.add(rt)
                     access = jwt_for(email, account_id)
-                    self._json(200, {
-                        "access_token": access,
-                        "id_token": jwt_for(email, account_id),
-                        "refresh_token": rt,
-                        "token_type": "Bearer",
-                    })
+                    self._json(
+                        200,
+                        {
+                            "access_token": access,
+                            "id_token": jwt_for(email, account_id),
+                            "refresh_token": rt,
+                            "token_type": "Bearer",
+                        },
+                    )
                     return
                 if grant == "refresh_token":
                     token = params.get("refresh_token")
-                    fixture.refresh_tokens_presented.append(token)
+                    if token is not None:
+                        fixture.refresh_tokens_presented.append(token)
                     gate = fixture.token_gate
                     if gate is not None:
                         try:
@@ -619,15 +750,27 @@ class FakeCodex:
                         match = True
                         if "refresh_token" in ov and ov["refresh_token"] != token:
                             match = False
-                        if "account_id" in ov and ov["account_id"] not in (fixture._refresh_tokens.get(token, {}).get("account_id"),):
+                        if "account_id" in ov and ov["account_id"] not in (
+                            fixture._refresh_tokens.get(token, {}).get("account_id"),
+                        ):
                             match = False
-                        if "email" in ov and ov["email"] not in (fixture._refresh_tokens.get(token, {}).get("email"),):
+                        if "email" in ov and ov["email"] not in (
+                            fixture._refresh_tokens.get(token, {}).get("email"),
+                        ):
                             match = False
                         if match:
                             # apply
-                            fixture.refresh_events.append({"event": "override", "token": token, "status": ov.get("status", 200)})
+                            fixture.refresh_events.append(
+                                {
+                                    "event": "override",
+                                    "token": token,
+                                    "status": ov.get("status", 200),
+                                }
+                            )
                             if ov.get("stall_s"):
-                                fixture.refresh_events.append({"event": "stall", "token": token, "stall_s": ov["stall_s"]})
+                                fixture.refresh_events.append(
+                                    {"event": "stall", "token": token, "stall_s": ov["stall_s"]}
+                                )
                                 if "next_n" in ov:
                                     ov["next_n"] -= 1
                                     if ov["next_n"] <= 0 and ov in fixture.refresh_overrides:
@@ -637,6 +780,7 @@ class FakeCodex:
                                 # Accept connection and stall without responding or closing
                                 # past the client's token POST timeout.
                                 import time as _time
+
                                 _time.sleep(float(ov["stall_s"]))
                                 self.close_connection = True
                                 try:
@@ -645,7 +789,11 @@ class FakeCodex:
                                     pass
                                 return
                             if ov.get("drop"):
-                                fixture.refresh_overrides.remove(ov) if ov in fixture.refresh_overrides and ov.get("next_n") is None else None
+                                fixture.refresh_overrides.remove(
+                                    ov
+                                ) if ov in fixture.refresh_overrides and ov.get(
+                                    "next_n"
+                                ) is None else None
                                 self.close_connection = True
                                 try:
                                     self.connection.close()
@@ -654,6 +802,7 @@ class FakeCodex:
                                 return
                             if ov.get("delay"):
                                 import time
+
                                 time.sleep(ov["delay"])
                             status = ov.get("status", 200)
                             body = ov.get("body")
@@ -668,7 +817,9 @@ class FakeCodex:
                                 self.end_headers()
                                 self.wfile.write(raw_bytes)
                             else:
-                                payload_obj = json.loads(body) if isinstance(body, str) else (body or {})
+                                payload_obj = (
+                                    json.loads(body) if isinstance(body, str) else (body or {})
+                                )
                                 self._json(status, payload_obj)
                             # remove single-use overrides by default; honour next_n if set
                             if "next_n" in ov:
@@ -680,11 +831,22 @@ class FakeCodex:
                             return
                     if fixture.token_status != 200 or fixture.token_payload is not None:
                         st = fixture.token_status
-                        payload = fixture.token_payload if fixture.token_payload is not None else {"access_token": "refreshed-access-default", "refresh_token": "refreshed-refresh-default"}
+                        payload = (
+                            fixture.token_payload
+                            if fixture.token_payload is not None
+                            else {
+                                "access_token": "refreshed-access-default",
+                                "refresh_token": "refreshed-refresh-default",
+                            }
+                        )
                         self._json(st, payload)
                         return
                     with fixture._token_lock:
-                        strict = fixture.stateful_tokens or token in fixture._issued_refresh or token in fixture._refresh_tokens
+                        strict = (
+                            fixture.stateful_tokens
+                            or token in fixture._issued_refresh
+                            or token in fixture._refresh_tokens
+                        )
                         rec = fixture._refresh_tokens.get(token)
                         outcome = None
                         if strict:
@@ -693,16 +855,38 @@ class FakeCodex:
                             elif rec.get("revoked"):
                                 outcome = (400, {"error": "invalid_grant"})
                             elif rec.get("used"):
-                                outcome = (401, {"error": "refresh_token_reused", "error_description": "Refresh token has already been used"})
+                                outcome = (
+                                    401,
+                                    {
+                                        "error": "refresh_token_reused",
+                                        "error_description": "Refresh token has already been used",
+                                    },
+                                )
                             else:
                                 # Atomic single-use rotation under lock.
                                 new_rt = "rt-" + uuid.uuid4().hex[:12]
                                 rec["used"] = True
                                 rec["superseded_by"] = new_rt
-                                fixture.register_refresh_token(new_rt, rec["email"], rec["account_id"], None)
+                                fixture.register_refresh_token(
+                                    new_rt, rec["email"], rec["account_id"], None
+                                )
                                 fixture._issued_refresh.add(new_rt)
-                                fixture.token_lineage.append({"old": token, "new": new_rt, "email": rec["email"], "account_id": rec["account_id"]})
-                                fixture.refresh_events.append({"event": "refresh", "old": token, "new": new_rt, "account_id": rec["account_id"]})
+                                fixture.token_lineage.append(
+                                    {
+                                        "old": token,
+                                        "new": new_rt,
+                                        "email": rec["email"],
+                                        "account_id": rec["account_id"],
+                                    }
+                                )
+                                fixture.refresh_events.append(
+                                    {
+                                        "event": "refresh",
+                                        "old": token,
+                                        "new": new_rt,
+                                        "account_id": rec["account_id"],
+                                    }
+                                )
                                 access = jwt_for(rec["email"], rec["account_id"])
                                 payload = {
                                     "access_token": access,
@@ -715,29 +899,38 @@ class FakeCodex:
                         self._json(outcome[0], outcome[1])
                         return
                     # default legacy
-                    self._json(200, {"access_token": "refreshed-access-default", "refresh_token": "refreshed-refresh-default", "token_type": "Bearer"})
+                    self._json(
+                        200,
+                        {
+                            "access_token": "refreshed-access-default",
+                            "refresh_token": "refreshed-refresh-default",
+                            "token_type": "Bearer",
+                        },
+                    )
                     return
                 self._json(400, {"error": "unsupported_grant_type"})
 
         # proxy CONNECT
         class Proxy(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
+            def log_message(self, format: str, *args: Any) -> None:
                 pass
 
-            def do_CONNECT(self):
+            def do_CONNECT(self) -> None:
                 host_port = self.path
                 host = host_port.split(":")[0].lower()
                 if host not in ALLOWED_HOSTS:
                     fixture.refused_connects.append(host_port)
                     self.send_error(403, "refused")
                     return
-                target = socket.create_connection(("127.0.0.1", fixture.tls.server_address[1]), timeout=60)
+                target = socket.create_connection(
+                    ("127.0.0.1", fixture.tls.server_address[1]), timeout=60
+                )
                 self.send_response(200, "Connection Established")
                 self.end_headers()
                 self.connection.settimeout(10)
                 target.settimeout(10)
 
-                def pump(src, dst):
+                def pump(src: socket.socket, dst: socket.socket) -> None:
                     try:
                         while True:
                             try:
@@ -767,7 +960,10 @@ class FakeCodex:
         self.tls.daemon_threads = True
         self.proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
         self.proxy.daemon_threads = True
-        self._threads = [threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True) for srv in (self.tls, self.proxy)]
+        self._threads = [
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            for srv in (self.tls, self.proxy)
+        ]
         for t in self._threads:
             t.start()
 
@@ -786,39 +982,40 @@ class FakeCodex:
             "HAX_MODEL": "gpt-5",
         }
 
-    def close(self):
+    def close(self) -> None:
         self.proxy.shutdown()
         self.tls.shutdown()
         self.proxy.server_close()
         self.tls.server_close()
 
-    def __enter__(self):
+    def __enter__(self) -> FakeCodex:
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, *exc: Any) -> None:
         self.close()
 
     # token_status setter tracking
     @property
-    def token_status(self):
+    def token_status(self) -> int:
         return self._token_status
 
     @token_status.setter
-    def token_status(self, v):
+    def token_status(self, v: int) -> None:
         self._token_status = v
         self.token_status_explicit = True
 
     @property
-    def token_payload(self):
+    def token_payload(self) -> dict[str, Any] | None:
         return self._token_payload
 
     @token_payload.setter
-    def token_payload(self, v):
+    def token_payload(self, v: dict[str, Any] | None) -> None:
         self._token_payload = v
         self.token_payload_explicit = True
 
 
-# fix init attributes order: token_status defined after? Need define before property usage? We set in __init__ before? Actually __init__ sets self.token_status = 200 after property exists. Fine. But _token_status not initialized before property access? setter sets. Fine.
+# __init__ sets self.token_status = 200 after the property is defined, and the setter
+# initializes _token_status before any property access.
 
 
 def seed_codex_pool(home: Path, accounts: list[dict[str, str]], active: str) -> None:
@@ -855,16 +1052,17 @@ def seed_codex_pool(home: Path, accounts: list[dict[str, str]], active: str) -> 
         pass
 
 
-def install_fake_browser(fake: "FakeCodex", bin_dir: Path, identity_selector=None) -> dict[str, str]:
+def install_fake_browser(
+    fake: FakeCodex, bin_dir: Path, identity_selector: Any = None
+) -> dict[str, str]:
     bin_dir.mkdir(parents=True, exist_ok=True)
     script = bin_dir / "xdg-open"
     log_path = fake.opened_urls_file
-    proxy = None
     # env proxy from fake
     env = fake.env
     proxy_url = env.get("https_proxy")
     ca = env.get("SSL_CERT_FILE")
-    content = f'''#!/usr/bin/env python3
+    content = f"""#!/usr/bin/env python3
 import os, ssl, sys, urllib.request, urllib.error, urllib.parse
 url = sys.argv[1]
 with open({str(log_path)!r}, "a") as f:
@@ -878,11 +1076,19 @@ current = url
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
-opener_proxy = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), proxy_handler, NoRedirect)
-opener_direct = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), direct_handler, NoRedirect)
+opener_proxy = urllib.request.build_opener(
+    urllib.request.HTTPSHandler(context=ctx), proxy_handler, NoRedirect
+)
+opener_direct = urllib.request.build_opener(
+    urllib.request.HTTPSHandler(context=ctx), direct_handler, NoRedirect
+)
 try:
     for _ in range(10):
-        opener = opener_direct if current.startswith(("http://localhost", "http://127.0.0.1")) else opener_proxy
+        opener = (
+            opener_direct
+            if current.startswith(("http://localhost", "http://127.0.0.1"))
+            else opener_proxy
+        )
         try:
             resp = opener.open(current, timeout=15)
             resp.read()
@@ -899,7 +1105,7 @@ except Exception as e:
     sys.stderr.write(str(e) + "\\n")
     sys.exit(1)
 sys.exit(1)
-'''
+"""
     script.write_text(content, encoding="utf-8")
     script.chmod(0o755)
     env_out = dict(env)

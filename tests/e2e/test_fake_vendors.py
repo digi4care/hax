@@ -14,8 +14,9 @@ forwarded over plain loopback HTTP to FakeVendors (FakeCodex(vendor_proxy_port=f
 
 from __future__ import annotations
 
-import os
 import subprocess
+from pathlib import Path
+from typing import Any
 
 import fake_codex
 import fake_vendors
@@ -23,7 +24,7 @@ import harness
 import pool_store
 
 
-def _write_route_config(home, route_id: str, block: dict) -> None:
+def _write_route_config(home: Path, route_id: str, block: dict[str, Any]) -> None:
     pool_store.write_hax_config(
         home,
         {"providers": {route_id: block}},
@@ -87,7 +88,13 @@ def _check_smoke(kind: str) -> None:
                 env[env_names[0]] = keys[0]
                 env[env_names[1]] = keys[1]
                 proc = subprocess.run(
-                    [str(harness.hax_binary()), f"--provider={kind}", f"--model={model}", "-p", "ping"],
+                    [
+                        str(harness.hax_binary()),
+                        f"--provider={kind}",
+                        f"--model={model}",
+                        "-p",
+                        "ping",
+                    ],
                     cwd=workdir,
                     env=env,
                     stdin=subprocess.DEVNULL,
@@ -113,7 +120,13 @@ def _check_smoke(kind: str) -> None:
             for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
                 env.pop(k, None)
             proc = subprocess.run(
-                [str(harness.hax_binary()), "--provider=fakevendor", f"--model={model}", "-p", "ping"],
+                [
+                    str(harness.hax_binary()),
+                    "--provider=fakevendor",
+                    f"--model={model}",
+                    "-p",
+                    "ping",
+                ],
                 cwd=workdir,
                 env=env,
                 stdin=subprocess.DEVNULL,
@@ -133,15 +146,25 @@ def _check_smoke(kind: str) -> None:
         gets = [r for r in fv.requests if r["method"] == "GET"]
         posts = [r for r in fv.requests if r["method"] == "POST"]
         harness.expect(
-            len(gets) >= 1 and all(r["route_id"] == (kind if kind != "fakevendor" else "fakevendor") for r in fv.requests),
-            f"{kind}: model catalog GET and ALL traffic must hit only this route on fake server, got {fv.requests!r}",
+            len(gets) >= 1
+            and all(
+                r["route_id"] == (kind if kind != "fakevendor" else "fakevendor")
+                for r in fv.requests
+            ),
+            f"{kind}: model catalog GET and ALL traffic must hit only this route "
+            f"on fake server, got {fv.requests!r}",
         )
         harness.expect(
             any(r["path"].endswith("/models") for r in gets),
             f"{kind}: fake model catalog path not requested: {[r['path'] for r in gets]}",
         )
         harness.expect(
-            len(posts) >= 1 and all(p["model"] == model and p["route_id"] == ("fakevendor" if kind == "fakevendor" else kind) for p in posts),
+            len(posts) >= 1
+            and all(
+                p["model"] == model
+                and p["route_id"] == ("fakevendor" if kind == "fakevendor" else kind)
+                for p in posts
+            ),
             f"{kind}: POST model must stay fixed on {model} on target route: {posts!r}",
         )
         last_post = posts[-1]
@@ -151,14 +174,16 @@ def _check_smoke(kind: str) -> None:
                 and last_post["x_api_key_label"] == want_label
                 and bool(last_post["anthropic_version"])
                 and not last_post["bearer_present"],
-                f"anthropic wire headers wrong (want x-api-key + anthropic-version, no Bearer): {last_post!r}",
+                f"anthropic wire headers wrong (want x-api-key + anthropic-version, "
+                f"no Bearer): {last_post!r}",
             )
         else:
             harness.expect(
                 last_post["bearer_present"]
                 and last_post["bearer_label"] == want_label
                 and not last_post["x_api_key_present"],
-                f"{kind} wire headers wrong (want Bearer {want_label}, no x-api-key): {last_post!r}",
+                f"{kind} wire headers wrong (want Bearer {want_label}, no x-api-key): "
+                f"{last_post!r}",
             )
         if kind == "fakevendor":
             harness.expect(

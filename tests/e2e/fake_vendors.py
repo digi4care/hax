@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -52,9 +51,18 @@ class FakeVendors:
         self._route_order: list[str] = []
         if routes is None:
             routes = {
-                "openai": {"dialect": "openai-responses", "models": ["fake-openai-m1", "fake-openai-m2"]},
-                "anthropic": {"dialect": "anthropic-messages", "models": ["fake-claude-m1", "fake-claude-m2"]},
-                "vendor": {"dialect": "openai-completions", "models": ["fake-vendor-m1", "fake-vendor-m2"]},
+                "openai": {
+                    "dialect": "openai-responses",
+                    "models": ["fake-openai-m1", "fake-openai-m2"],
+                },
+                "anthropic": {
+                    "dialect": "anthropic-messages",
+                    "models": ["fake-claude-m1", "fake-claude-m2"],
+                },
+                "vendor": {
+                    "dialect": "openai-completions",
+                    "models": ["fake-vendor-m1", "fake-vendor-m2"],
+                },
             }
         self._add_routes(routes)
 
@@ -65,7 +73,10 @@ class FakeVendors:
         self.default_responses_route_id = None
         for rid in self._route_order:
             d = self.routes[rid]["dialect"]
-            if self.default_openai_route_id is None and d in ("openai-completions", "openai-responses"):
+            if self.default_openai_route_id is None and d in (
+                "openai-completions",
+                "openai-responses",
+            ):
                 self.default_openai_route_id = rid
             if self.default_anthropic_route_id is None and d == "anthropic-messages":
                 self.default_anthropic_route_id = rid
@@ -136,7 +147,10 @@ class FakeVendors:
             "dialect": dialect,
             "models": models,
             "hosts": list(cfg.get("hosts") or []),
-            "default_scenario": cfg.get("default_scenario", self.default_scenario if hasattr(self, "default_scenario") else "ok"),
+            "default_scenario": cfg.get(
+                "default_scenario",
+                self.default_scenario if hasattr(self, "default_scenario") else "ok",
+            ),
         }
         if rid in self.routes:
             self.routes[rid].update(route)
@@ -198,7 +212,7 @@ class FakeVendors:
         key = self._label_to_key.get(target, target)
         if key not in self._key_to_label:
             # treat target as both key and label by default
-            self._key_to_label[key] = target if target not in self._key_to_label.values() else target
+            self._key_to_label[key] = target
         label = self._key_to_label.get(key, target)
         self._key_to_label[key] = label
         self._label_to_key[label] = key
@@ -219,7 +233,7 @@ class FakeVendors:
         if isinstance(scenario, list):
             idx = self._scenario_index.get(key, 0)
             item = scenario[min(idx, len(scenario) - 1)]
-            if idx < len(scenario) - 1:
+            if idx < len(scenario) - 1 and key is not None:
                 self._scenario_index[key] = idx + 1
             return _normalize_scenario(item)
         return _normalize_scenario(scenario)
@@ -244,9 +258,15 @@ class FakeVendors:
         if low.endswith("/messages"):
             return self.default_anthropic_route_id or self._route_order[0]
         if low.endswith("/responses"):
-            return self.default_responses_route_id or self.default_openai_route_id or self._route_order[0]
+            return (
+                self.default_responses_route_id
+                or self.default_openai_route_id
+                or self._route_order[0]
+            )
         if low.endswith("/chat/completions"):
-            return self.default_chat_route_id or self.default_openai_route_id or self._route_order[0]
+            return (
+                self.default_chat_route_id or self.default_openai_route_id or self._route_order[0]
+            )
         if low.endswith("/models"):
             if headers.get("anthropic-version") or headers.get("x-api-key"):
                 return self.default_anthropic_route_id or self._route_order[0]
@@ -320,11 +340,14 @@ class FakeVendors:
             "bearer_label": self._key_to_label.get(bearer) if bearer else None,
             "x_api_key_present": bool(x_api),
             "x_api_key_label": self._key_to_label.get(x_api) if x_api else None,
-            "anthropic_version": headers.get("anthropic-version") or headers.get("Anthropic-Version"),
+            "anthropic_version": headers.get("anthropic-version")
+            or headers.get("Anthropic-Version"),
             "messages_count": messages_count,
             "input_count": input_count,
             "body": body,
-            "headers": {k: v for k, v in headers.items() if k.lower() not in ("authorization", "x-api-key")},
+            "headers": {
+                k: v for k, v in headers.items() if k.lower() not in ("authorization", "x-api-key")
+            },
         }
         with self._requests_lock:
             self.requests.append(entry)
@@ -344,7 +367,16 @@ class FakeVendors:
             models = route["models"]
             payload = {
                 "object": "list",
-                "data": [{"id": m, "object": "model", "type": "model", "display_name": m, "created_at": "2025-01-01T00:00:00Z"} for m in models],
+                "data": [
+                    {
+                        "id": m,
+                        "object": "model",
+                        "type": "model",
+                        "display_name": m,
+                        "created_at": "2025-01-01T00:00:00Z",
+                    }
+                    for m in models
+                ],
                 "has_more": False,
             }
             raw = json.dumps(payload).encode()
@@ -384,14 +416,17 @@ class FakeVendors:
                 status = status_map[stype]
             handler.send_response(status)
             if stype == "header-quota-429":
-                hname = spec.get("header", spec.get("header_name", "x-codex-rate-limit-reached-type"))
+                hname = spec.get(
+                    "header", spec.get("header_name", "x-codex-rate-limit-reached-type")
+                )
                 hval = spec.get("marker", spec.get("header_value", "primary_rate_limit"))
                 handler.send_header(hname, hval)
-            err_body = {"error": {"message": f"fake {stype}"}}
+            err_body: dict[str, Any] = {}
+            err_body["error"] = {"message": f"fake {stype}"}
             if stype == "body-quota-429":
                 err_body["error"]["code"] = spec.get("code", "api_key_spend_limit_exceeded")
             if spec.get("code") and stype != "body-quota-429":
-                err_body["error"]["code"] = spec.get("code")
+                err_body["error"]["code"] = spec["code"]
             raw_err = json.dumps(err_body).encode()
             handler.send_header("Content-Type", "application/json")
             handler.send_header("Content-Length", str(len(raw_err)))
@@ -438,19 +473,30 @@ class FakeVendors:
         handler.send_header("Access-Control-Allow-Origin", "*")
         handler.end_headers()
 
-        model = spec.get("model") or model_from_body or (route["models"][0] if route["models"] else "fake-model")
+        model = (
+            spec.get("model")
+            or model_from_body
+            or (route["models"][0] if route["models"] else "fake-model")
+        )
         text = spec.get("text")
         if text is None:
             try:
-                text = self.text_template.format(key_label=key_label or "", model=model, route_id=route_id)
+                text = self.text_template.format(
+                    key_label=key_label or "", model=model, route_id=route_id
+                )
             except Exception:
                 text = self.text_template
         tool = spec.get("tool")
-        is_tool = stype in ("tool", "tool-call", "tool_call", "read") or bool(tool) or stype == "tool_call"
+        is_tool = (
+            stype in ("tool", "tool-call", "tool_call", "read")
+            or bool(tool)
+            or stype == "tool_call"
+        )
         if stype == "ok":
             is_tool = False
         if tool is None and is_tool:
             tool = {"name": "read", "arguments": {"path": spec.get("path", self.tool_path)}}
+        tool_map: dict[str, Any] = tool if isinstance(tool, dict) else {}
 
         midstream_after = stype == "midstream-after"
 
@@ -458,7 +504,7 @@ class FakeVendors:
             for c in chunks:
                 try:
                     handler.wfile.write((c + "\n").encode() if not c.endswith("\n") else c.encode())
-                    # ensure SSE framing: if caller passed full event, keep; else wrap? We'll pass full frames.
+                    # Keep full event frames as passed; otherwise wrap below.
                     handler.wfile.flush()
                 except Exception:
                     return
@@ -468,25 +514,29 @@ class FakeVendors:
         if dialect == "openai-completions":
             if is_tool:
                 cid = spec.get("call_id", "call_1")
-                tname = tool.get("name", "read")
-                targs = tool.get("arguments", {"path": self.tool_path})
+                tname = tool_map.get("name", "read")
+                targs = tool_map.get("arguments", {"path": self.tool_path})
                 targs_json = json.dumps(targs)
                 chunk = {
                     "id": "chatcmpl-fake",
                     "object": "chat.completion.chunk",
                     "model": model,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {
-                            "tool_calls": [{
-                                "index": 0,
-                                "id": cid,
-                                "type": "function",
-                                "function": {"name": tname, "arguments": targs_json},
-                            }]
-                        },
-                        "finish_reason": None,
-                    }],
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": cid,
+                                        "type": "function",
+                                        "function": {"name": tname, "arguments": targs_json},
+                                    }
+                                ]
+                            },
+                            "finish_reason": None,
+                        }
+                    ],
                 }
                 frames.append("data: " + json.dumps(chunk))
                 fin = {
@@ -516,70 +566,200 @@ class FakeVendors:
             if is_tool:
                 cid = spec.get("call_id", "call_1")
                 item_id = spec.get("item_id", "fc_1")
-                tname = tool.get("name", "read")
-                targs = tool.get("arguments", {"path": self.tool_path})
+                tname = tool_map.get("name", "read")
+                targs = tool_map.get("arguments", {"path": self.tool_path})
                 targs_json = json.dumps(targs)
                 frames.append("event: response.output_item.added")
-                frames.append("data: " + json.dumps({
-                    "type": "response.output_item.added",
-                    "output_index": 0,
-                    "item": {"type": "function_call", "id": item_id, "call_id": cid, "name": tname, "arguments": ""},
-                }))
+                frames.append(
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "response.output_item.added",
+                            "output_index": 0,
+                            "item": {
+                                "type": "function_call",
+                                "id": item_id,
+                                "call_id": cid,
+                                "name": tname,
+                                "arguments": "",
+                            },
+                        }
+                    )
+                )
                 frames.append("event: response.function_call_arguments.delta")
-                frames.append("data: " + json.dumps({
-                    "type": "response.function_call_arguments.delta",
-                    "item_id": item_id,
-                    "output_index": 0,
-                    "delta": targs_json,
-                }))
+                frames.append(
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "response.function_call_arguments.delta",
+                            "item_id": item_id,
+                            "output_index": 0,
+                            "delta": targs_json,
+                        }
+                    )
+                )
                 frames.append("event: response.output_item.done")
-                frames.append("data: " + json.dumps({
-                    "type": "response.output_item.done",
-                    "output_index": 0,
-                    "item": {"type": "function_call", "id": item_id, "call_id": cid, "name": tname, "arguments": targs_json},
-                }))
+                frames.append(
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "response.output_item.done",
+                            "output_index": 0,
+                            "item": {
+                                "type": "function_call",
+                                "id": item_id,
+                                "call_id": cid,
+                                "name": tname,
+                                "arguments": targs_json,
+                            },
+                        }
+                    )
+                )
             else:
                 frames.append("event: response.output_text.delta")
-                frames.append("data: " + json.dumps({"type": "response.output_text.delta", "delta": text}))
+                frames.append(
+                    "data: " + json.dumps({"type": "response.output_text.delta", "delta": text})
+                )
             frames.append("event: response.completed")
-            frames.append("data: " + json.dumps({"type": "response.completed", "response": {"id": "resp_fake", "model": model, "usage": {"input_tokens": 1, "output_tokens": 1}}}))
+            frames.append(
+                "data: "
+                + json.dumps(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_fake",
+                            "model": model,
+                            "usage": {"input_tokens": 1, "output_tokens": 1},
+                        },
+                    }
+                )
+            )
         else:  # anthropic-messages
             msg_id = "msg_fake"
             if is_tool:
                 cid = spec.get("call_id", "toolu_1")
-                tname = tool.get("name", "read")
-                targs = tool.get("arguments", {"path": self.tool_path})
+                tname = tool_map.get("name", "read")
+                targs = tool_map.get("arguments", {"path": self.tool_path})
                 targs_json = json.dumps(targs)
                 frames.append("event: message_start")
-                frames.append("data: " + json.dumps({"type": "message_start", "message": {"id": msg_id, "type": "message", "role": "assistant", "content": [], "model": model, "usage": {"input_tokens": 1, "output_tokens": 0}}}))
+                frames.append(
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "id": msg_id,
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [],
+                                "model": model,
+                                "usage": {"input_tokens": 1, "output_tokens": 0},
+                            },
+                        }
+                    )
+                )
                 frames.append("event: content_block_start")
-                frames.append("data: " + json.dumps({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": cid, "name": tname, "input": {}}}))
+                frames.append(
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "content_block_start",
+                            "index": 0,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": cid,
+                                "name": tname,
+                                "input": {},
+                            },
+                        }
+                    )
+                )
                 frames.append("event: content_block_delta")
-                frames.append("data: " + json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": targs_json}}))
+                frames.append(
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "input_json_delta", "partial_json": targs_json},
+                        }
+                    )
+                )
                 frames.append("event: content_block_stop")
                 frames.append("data: " + json.dumps({"type": "content_block_stop", "index": 0}))
                 frames.append("event: message_delta")
-                frames.append("data: " + json.dumps({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 1}}))
+                frames.append(
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": "tool_use"},
+                            "usage": {"output_tokens": 1},
+                        }
+                    )
+                )
                 frames.append("event: message_stop")
                 frames.append("data: " + json.dumps({"type": "message_stop"}))
             else:
                 frames.append("event: message_start")
-                frames.append("data: " + json.dumps({"type": "message_start", "message": {"id": msg_id, "type": "message", "role": "assistant", "content": [], "model": model, "usage": {"input_tokens": 1, "output_tokens": 0}}}))
+                frames.append(
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "id": msg_id,
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [],
+                                "model": model,
+                                "usage": {"input_tokens": 1, "output_tokens": 0},
+                            },
+                        }
+                    )
+                )
                 frames.append("event: content_block_start")
-                frames.append("data: " + json.dumps({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}))
+                frames.append(
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "content_block_start",
+                            "index": 0,
+                            "content_block": {"type": "text", "text": ""},
+                        }
+                    )
+                )
                 frames.append("event: content_block_delta")
-                frames.append("data: " + json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}))
+                frames.append(
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "text_delta", "text": text},
+                        }
+                    )
+                )
                 frames.append("event: content_block_stop")
                 frames.append("data: " + json.dumps({"type": "content_block_stop", "index": 0}))
                 frames.append("event: message_delta")
-                frames.append("data: " + json.dumps({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}))
+                frames.append(
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": "end_turn"},
+                            "usage": {"output_tokens": 1},
+                        }
+                    )
+                )
                 frames.append("event: message_stop")
                 frames.append("data: " + json.dumps({"type": "message_stop"}))
 
         # write frames
         try:
-            # group into SSE events: for responses/anthropic, frames already alternate event/data; ensure blank line after each data
-            # We stored "event:..." and "data:..." as separate strings. Need join with \n and blank line per event.
+            # Group alternating event/data strings into SSE blocks with a blank
+            # line after each data line.
             # Reconstruct: iterate; when we see event line followed by data line, combine.
             i = 0
             # Build list of SSE event blocks
@@ -627,7 +807,7 @@ class FakeVendors:
             self._thread.join(timeout=5)
             self._thread = None
 
-    def __enter__(self) -> "FakeVendors":
+    def __enter__(self) -> FakeVendors:
         return self
 
     def __exit__(self, *exc: Any) -> None:

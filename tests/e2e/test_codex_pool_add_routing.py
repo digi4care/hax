@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Regression tests for /accounts add pool cardinality and per-route add dispatch.
 
-  R5 (T-ADD-01): real simulated OAuth login + /accounts add 1 -> 2 -> 3, then explicit remove of
-  ONE target -> N-1, then binary restart on the same scratch XDG_STATE_HOME -> exact surviving
-  pool keys persist and mode stays 0600. Expected GREEN on current Codex path.
-  R6 (T-PLG-04, bug hax-hlj.9): /accounts on non-Codex routes (ENV pools on openai/fakevendor
-  and NONE pool-less routes) must NOT run Codex OAuth, must never print auth.openai.com login
-  URLs, must name the resolved route in guidance/messages, and must not mutate Codex store.
+R5 (T-ADD-01): real simulated OAuth login + /accounts add 1 -> 2 -> 3, then explicit remove of
+ONE target -> N-1, then binary restart on the same scratch XDG_STATE_HOME -> exact surviving
+pool keys persist and mode stays 0600. Expected GREEN on current Codex path.
+R6 (T-PLG-04, bug hax-hlj.9): /accounts on non-Codex routes (ENV pools on openai/fakevendor
+and NONE pool-less routes) must NOT run Codex OAuth, must never print auth.openai.com login
+URLs, must name the resolved route in guidance/messages, and must not mutate Codex store.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 import time
 from pathlib import Path
+from typing import Any
 
 import fake_codex
 import fake_vendors
@@ -49,7 +50,8 @@ def _wait_pool_count(home: Path, expected: int, timeout: float = 12.0) -> None:
             return
         time.sleep(0.1)
     raise harness.ScenarioFailure(
-        f"timed out waiting for pool count {expected}; last={last} auth={pool_store.read_auth(home)!r}"
+        f"timed out waiting for pool count {expected}; "
+        f"last={last} auth={pool_store.read_auth(home)!r}"
     )
 
 
@@ -68,7 +70,8 @@ def test_r5_add_1_2_3_remove_and_restart_roundtrip() -> None:
             {
                 "XDG_STATE_HOME": str(home / "state"),
                 "XDG_CONFIG_HOME": str(home / ".config"),
-                # Fresh empty codex route stays interactive in no-provider state (.16); add runs OAuth.
+                # Fresh empty codex route stays interactive in no-provider state (.16);
+                # add runs OAuth.
                 "HAX_PROVIDER": "codex",
                 "HAX_MODEL": "gpt-5",
             }
@@ -94,7 +97,9 @@ def test_r5_add_1_2_3_remove_and_restart_roundtrip() -> None:
                 pool_store.assert_pool_invariants(
                     home, n, list_output=rows, snapshots=siblings_snap
                 )
-                harness.expect(email in plain, f"account {email} missing from list at N={n}:\n{plain}")
+                harness.expect(
+                    email in plain, f"account {email} missing from list at N={n}:\n{plain}"
+                )
 
             before_remove_keys = set(pool_store.pool_keys(home))
             # Remove ONE explicit target: three@example.com -> 2 rows remain, N-1 invariant.
@@ -105,7 +110,7 @@ def test_r5_add_1_2_3_remove_and_restart_roundtrip() -> None:
             term.wait_for("removed codex account three@example.com", timeout=8)
             _wait_pool_count(home, 2)
             expected_after_remove = before_remove_keys - {removed_key}
-            rows_after, plain_after = _list_codex_rows(term)
+            rows_after, _plain_after = _list_codex_rows(term)
             pool_store.assert_pool_invariants(
                 home, 2, list_output=rows_after, expected_keys=expected_after_remove
             )
@@ -120,7 +125,7 @@ def test_r5_add_1_2_3_remove_and_restart_roundtrip() -> None:
         term2 = harness.Terminal("", home=home, workdir=workdir, extra_env=env, size=(140, 40))
         try:
             term2.wait_for("❯", timeout=10)
-            rows2, plain2 = _list_codex_rows(term2)
+            rows2, _plain2 = _list_codex_rows(term2)
             pool_store.assert_pool_invariants(
                 home, 2, list_output=rows2, expected_keys=expected_after_remove
             )
@@ -137,7 +142,9 @@ def _run_r6_route(route_id: str) -> None:
         }
     }
     keys = (f"sk-r6-{route_id}-1", f"sk-r6-{route_id}-2")
-    with fake_vendors.FakeVendors(routes=fv_routes, key_labels={keys[0]: "k1", keys[1]: "k2"}) as fv:
+    with fake_vendors.FakeVendors(
+        routes=fv_routes, key_labels={keys[0]: "k1", keys[1]: "k2"}
+    ) as fv:
         if route_id in ("openai", "anthropic"):
             block = {"api_key_pool_env": f"R6_K1_{route_id.upper()},R6_K2_{route_id.upper()}"}
             pool_store.write_hax_config(
@@ -178,7 +185,8 @@ def _run_r6_route(route_id: str) -> None:
                 }
             )
 
-            # Pre-existing legitimate Codex pool must remain untouched by /accounts add on another route.
+            # Pre-existing legitimate Codex pool must remain untouched by /accounts add
+            # on another route.
             fake.seed_codex_pool(
                 home,
                 [
@@ -215,7 +223,11 @@ def _run_r6_route(route_id: str) -> None:
                         picker_confirmed = True
                         time.sleep(0.3)
                         continue
-                    if "api_key_pool_env" in screen or "logged in as" in screen or "approve the login in your browser" in screen:
+                    if (
+                        "api_key_pool_env" in screen
+                        or "logged in as" in screen
+                        or "approve the login in your browser" in screen
+                    ):
                         time.sleep(1.5)
                         screen = _plain(term.screen())
                         break
@@ -227,34 +239,46 @@ def _run_r6_route(route_id: str) -> None:
 
             codex_after = pool_store.read_auth(home).get("codex")
             token_posts = [
-                r for r in fake.requests if r["method"] == "POST" and r["path"].startswith("/oauth/token")
+                r
+                for r in fake.requests
+                if r["method"] == "POST" and r["path"].startswith("/oauth/token")
             ]
             opened = fake.opened_urls()
-            auth_urls = fake.added_urls if hasattr(fake, "added_urls") else [
-                u for u in fake.opened_urls() if "auth.openai.com" in u
-            ]
-            authorize_hits = [
-                r for r in fake.requests if r["path"].startswith("/oauth/authorize")
-            ]
+            auth_urls = (
+                fake.added_urls
+                if hasattr(fake, "added_urls")
+                else [u for u in fake.opened_urls() if "auth.openai.com" in u]
+            )
+            authorize_hits = [r for r in fake.requests if r["path"].startswith("/oauth/authorize")]
 
             problems = []
-            if "auth.openai.com" in screen or "approve the login in your browser" in screen or auth_urls or authorize_hits or "log in to ChatGPT with" in screen:
+            if (
+                "auth.openai.com" in screen
+                or "approve the login in your browser" in screen
+                or auth_urls
+                or authorize_hits
+                or "log in to ChatGPT with" in screen
+            ):
                 problems.append(
                     "Codex OAuth flow/URL was triggered on non-Codex route "
                     f"(browser URLs opened={len(opened)}, authorize hits={len(authorize_hits)})"
                 )
             if token_posts:
-                problems.append(f"{len(token_posts)} requests hit fake Codex /oauth/token during non-Codex add")
+                problems.append(
+                    f"{len(token_posts)} requests hit fake Codex /oauth/token during non-Codex add"
+                )
             if "api_key_pool_env" not in screen:
-                problems.append("missing actionable api_key_pool_env config guidance in REPL output")
+                problems.append(
+                    "missing actionable api_key_pool_env config guidance in REPL output"
+                )
             if codex_before != codex_after:
                 problems.append(
-                    f"Codex credential pool in auth.json was modified: count {len(codex_before['accounts']) if codex_before else 0} -> {len(codex_after['accounts']) if codex_after else 0}"
+                    f"Codex credential pool in auth.json was modified: count "
+                    f"{len(codex_before['accounts']) if codex_before else 0} -> "
+                    f"{len(codex_after['accounts']) if codex_after else 0}"
                 )
             try:
-                pool_store.assert_pool_invariants(
-                    home, 1, expected_keys=before_codex_keys
-                )
+                pool_store.assert_pool_invariants(home, 1, expected_keys=before_codex_keys)
             except AssertionError as exc:
                 problems.append(f"assert_pool_invariants on untouched Codex pool failed: {exc}")
 
@@ -281,20 +305,21 @@ def test_r6_add_on_custom_fakevendor_pool_does_not_run_codex_oauth() -> None:
 def _assert_sentinel_codex_untouched(
     home: Path,
     keys: set[str],
-    snaps: dict[str, dict],
-    codex_entry_before: dict | None,
+    snaps: dict[str, dict[str, Any]],
+    codex_entry_before: dict[str, Any] | None,
 ) -> None:
-    pool_store.assert_pool_invariants(
-        home, 1, expected_keys=keys, snapshots=snaps
-    )
+    pool_store.assert_pool_invariants(home, 1, expected_keys=keys, snapshots=snaps)
     after = pool_store.read_auth(home).get("codex")
     harness.expect(
         after == codex_entry_before,
-        f"Codex entry in auth.json changed on non-Codex /accounts verbs: before={codex_entry_before!r} after={after!r}",
+        f"Codex entry in auth.json changed on non-Codex /accounts verbs: "
+        f"before={codex_entry_before!r} after={after!r}",
     )
 
 
-def _seed_sentinel(fake: fake_codex.FakeCodex, home: Path) -> tuple[set[str], dict[str, dict], dict | None]:
+def _seed_sentinel(
+    fake: fake_codex.FakeCodex, home: Path
+) -> tuple[set[str], dict[str, dict[str, Any]], dict[str, Any] | None]:
     fake.seed_codex_pool(
         home,
         [
@@ -329,7 +354,7 @@ def _send_line(term: harness.Terminal, line: str, marker: str, timeout: float = 
 
 def _run_none_route(route_id: str, with_api_key_env: bool) -> None:
     home, workdir = harness.make_home()
-    fv_routes: dict[str, dict] = {}
+    fv_routes: dict[str, dict[str, Any]] = {}
     cfg: dict[str, object] = {"provider": route_id}
     if route_id != "mock":
         block: dict[str, str] = {"base_url": "http://127.0.0.1:1/v1"}
@@ -346,9 +371,7 @@ def _run_none_route(route_id: str, with_api_key_env: bool) -> None:
             provs = cfg["providers"]
             assert isinstance(provs, dict)
             provs[route_id]["base_url"] = f"{fv.base_url}/v1"
-        pool_store.write_hax_config(
-            home, cfg, env={"XDG_CONFIG_HOME": str(home / ".config")}
-        )
+        pool_store.write_hax_config(home, cfg, env={"XDG_CONFIG_HOME": str(home / ".config")})
         with fake_codex.FakeCodex(home, mode="ok", vendor_proxy_port=fv.port) as fake:
             fake.add_login_identity("intruder@example.com", "acct-intruder")
             env = fake.install_fake_browser(home / "fake-bin")
@@ -410,7 +433,9 @@ def _run_none_route(route_id: str, with_api_key_env: bool) -> None:
             ]
             for bad in forbidden:
                 if bad in pane_all:
-                    problems.append(f"hardcoded Codex/OAuth notice leaked on {route_id} NONE route: {bad!r}")
+                    problems.append(
+                        f"hardcoded Codex/OAuth notice leaked on {route_id} NONE route: {bad!r}"
+                    )
             if fake.opened_urls():
                 problems.append(f"fake browser opened on NONE route: {fake.opened_urls()!r}")
             token_posts = [
@@ -418,12 +443,11 @@ def _run_none_route(route_id: str, with_api_key_env: bool) -> None:
                 for r in fake.requests
                 if r["method"] == "POST" and r["path"].startswith("/oauth/token")
             ]
-            authorize_hits = [
-                r for r in fake.requests if r["path"].startswith("/oauth/authorize")
-            ]
+            authorize_hits = [r for r in fake.requests if r["path"].startswith("/oauth/authorize")]
             if token_posts or authorize_hits:
                 problems.append(
-                    f"OAuth traffic hit fake IdP on NONE route: token={len(token_posts)} authorize={len(authorize_hits)}"
+                    f"OAuth traffic hit fake IdP on NONE route: "
+                    f"token={len(token_posts)} authorize={len(authorize_hits)}"
                 )
             try:
                 _assert_sentinel_codex_untouched(home, keys, snaps, codex_entry_before)
@@ -463,7 +487,9 @@ def _run_env_verb_matrix(route_id: str) -> None:
         if route_id == "fakevendor"
         else (f"ENV_MX_K1_{route_id.upper()}", f"ENV_MX_K2_{route_id.upper()}")
     )
-    with fake_vendors.FakeVendors(routes=fv_routes, key_labels={keys[0]: "k1", keys[1]: "k2"}) as fv:
+    with fake_vendors.FakeVendors(
+        routes=fv_routes, key_labels={keys[0]: "k1", keys[1]: "k2"}
+    ) as fv:
         if route_id == "openai":
             block = {"api_key_pool_env": f"{env_names[0]},{env_names[1]}"}
         else:
@@ -521,7 +547,11 @@ def _run_env_verb_matrix(route_id: str) -> None:
                 term.close()
 
             problems = []
-            if env_names[0] not in out_list or env_names[1] not in out_list or "strategy:" not in out_list:
+            if (
+                env_names[0] not in out_list
+                or env_names[1] not in out_list
+                or "strategy:" not in out_list
+            ):
                 problems.append(f"ENV list did not show env names and strategy:\n{out_list}")
             want_pin = f"{route_id} pinned to account {env_names[0]}"
             if want_pin not in out_pin:
@@ -546,7 +576,8 @@ def _run_env_verb_matrix(route_id: str) -> None:
                 raise harness.ScenarioFailure(
                     f"ENV verb matrix failed on '{route_id}':\n"
                     + "\n".join(problems)
-                    + f"\n--- list ---\n{out_list}\n--- pin ---\n{out_pin}\n--- remove ---\n{out_remove}"
+                    + f"\n--- list ---\n{out_list}\n--- pin ---\n"
+                    f"{out_pin}\n--- remove ---\n{out_remove}"
                 )
 
 

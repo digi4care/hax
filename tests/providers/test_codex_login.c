@@ -1,20 +1,12 @@
 /* SPDX-License-Identifier: MIT */
-#include <ctype.h>
 #include <fcntl.h>
 #include <jansson.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/fcntl.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
 
 #include "cred_store.h"
 #include "harness.h"
@@ -24,10 +16,8 @@
 #include "providers/codex_auth.h"
 #include "providers/codex_login.h"
 #include "providers/provider_config.h"
-#include "terminal/interrupt.h"
 #include "terminal/picker.h"
 #include "text/base64.h"
-#include "transport/ca.h"
 
 /* Build a JWT whose payload is `claims`; the header and signature are never inspected. */
 static char *make_jwt(const char *claims)

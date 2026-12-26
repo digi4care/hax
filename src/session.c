@@ -6,7 +6,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <jansson.h>
-#include <jansson_config.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
