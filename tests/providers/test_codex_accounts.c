@@ -1412,6 +1412,8 @@ static void test_ac2_upsert_identity_no_silent_pairing(void)
     EXPECT(json_object_get(r, "id_token") != NULL);
     EXPECT_STR_EQ(json_string_value(json_object_get(r, "id_token")), alice_id_token);
 
+    if (next)
+        json_decref(next);
     json_decref(entry);
 }
 

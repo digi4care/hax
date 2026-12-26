@@ -487,7 +487,23 @@ static enum cred_store_verdict repersist_transaction(json_t *entry, json_t **rep
         account ? json_string_value(json_object_get(account, "refresh_token")) : NULL;
     if (!cur_refresh || strcmp(cur_refresh, ctx->spent_refresh_token) != 0)
         return CRED_STORE_KEEP;
-    *replacement = json_incref(ctx->bundle);
+    json_t *src_account = codex_accounts_entry_find(ctx->bundle, ctx->pool_key);
+    if (!src_account)
+        return CRED_STORE_KEEP;
+    json_t *next = json_deep_copy(entry);
+    json_t *dst = next ? copied_account_slot(entry, next, account) : NULL;
+    if (!dst) {
+        json_decref(next);
+        return CRED_STORE_KEEP;
+    }
+    const char *keys[] = {"access_token", "refresh_token", "id_token"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        json_t *val = json_object_get(src_account, keys[i]);
+        if (val)
+            json_object_set(dst, keys[i], val);
+    }
+    json_object_del(dst, "needs_relogin");
+    *replacement = next;
     return CRED_STORE_WRITE;
 }
 

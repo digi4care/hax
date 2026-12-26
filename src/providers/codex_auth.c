@@ -824,6 +824,7 @@ static int codex_auth_prepare(void *auth, int allow_refresh, http_tick_cb tick, 
                     if (next != SIZE_MAX) {
                         adopt_pool_account(session, next);
                         set_pool_binding(session, next);
+                        pool_state_push_notice(&session->sel, notice);
                         session->relogin_rejected = 0;
                         return 0;
                     }
