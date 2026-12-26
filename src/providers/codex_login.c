@@ -380,6 +380,20 @@ static enum cred_store_verdict refresh_transaction(json_t *entry, json_t **repla
     if (!account)
         return CRED_STORE_KEEP;
 
+    /* A bare or legacy pool_key can resolve via codex_accounts_entry_find's first-match
+     * account_id fallback onto another workspace sibling: never adopt or spend tokens of a
+     * row whose known email conflicts with the caller's identity. */
+    if (tx->current_email && *tx->current_email) {
+        const char *row_id_token = json_string_value(json_object_get(account, "id_token"));
+        char *row_email = row_id_token ? codex_jwt_email(row_id_token) : NULL;
+        if (!row_email)
+            row_email = xstrdup(json_string_value(json_object_get(account, "email")));
+        int email_conflict = row_email && *row_email && strcmp(row_email, tx->current_email) != 0;
+        free(row_email);
+        if (email_conflict)
+            return CRED_STORE_KEEP;
+    }
+
     const char *entry_access = json_string_value(json_object_get(account, "access_token"));
     const char *entry_refresh = json_string_value(json_object_get(account, "refresh_token"));
     if (!entry_access || !*entry_access || !entry_refresh || !*entry_refresh)
@@ -454,6 +468,29 @@ static enum cred_store_verdict refresh_transaction(json_t *entry, json_t **repla
     return CRED_STORE_WRITE;
 }
 
+struct repersist_ctx {
+    const char *pool_key;
+    const char *spent_refresh_token;
+    json_t *bundle;
+};
+
+/* Retry persisting a rotated bundle only while the store still holds the exact spent
+ * refresh grant we rotated from; never clobber a newer sibling rotation. */
+static enum cred_store_verdict repersist_transaction(json_t *entry, json_t **replacement,
+                                                     void *user)
+{
+    struct repersist_ctx *ctx = user;
+    if (!entry || !ctx->pool_key || !ctx->spent_refresh_token || !ctx->bundle)
+        return CRED_STORE_KEEP;
+    json_t *account = codex_accounts_entry_find(entry, ctx->pool_key);
+    const char *cur_refresh =
+        account ? json_string_value(json_object_get(account, "refresh_token")) : NULL;
+    if (!cur_refresh || strcmp(cur_refresh, ctx->spent_refresh_token) != 0)
+        return CRED_STORE_KEEP;
+    *replacement = json_incref(ctx->bundle);
+    return CRED_STORE_WRITE;
+}
+
 enum codex_refresh_result codex_login_ensure_fresh(struct codex_auth *auth, int force,
                                                    http_tick_cb tick, void *tick_user)
 {
@@ -491,9 +528,18 @@ enum codex_refresh_result codex_login_ensure_fresh(struct codex_auth *auth, int 
     /* Losing this write leaves the store a rotation behind; the in-memory adoption below carries
      * this session, and the next rotation's stale-behind overwrite retries the persist. */
     if (tx.refreshed && stored != 1) {
-        char *path = cred_store_file_path();
-        hax_warn("cannot persist refreshed codex login to %s", path ? path : "the state directory");
-        free(path);
+        struct repersist_ctx rctx = {
+            .pool_key = tx.current_pool_key,
+            .spent_refresh_token = tx.spent_refresh_token,
+            .bundle = tx.adopted,
+        };
+        int repersisted = cred_store_update("codex", repersist_transaction, &rctx);
+        if (repersisted != 1) {
+            char *path = cred_store_file_path();
+            hax_warn("cannot persist refreshed codex login to %s",
+                     path ? path : "the state directory");
+            free(path);
+        }
     }
 
     free(tx.spent_refresh_token);

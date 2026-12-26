@@ -466,6 +466,24 @@ json_t *codex_accounts_entry_upsert(json_t *entry, const json_t *account)
             return NULL;
         }
     }
+    if (existing && via_bare_match) {
+        /* Never merge an email-less bare upsert into an email-identified row (id_token
+         * email, no top-level email label): append it as its own distinct row instead. */
+        const char *cur_top_email = json_string_value(json_object_get(existing, "email"));
+        const char *in_top_email = json_string_value(json_object_get(account, "email"));
+        if ((!cur_top_email || !*cur_top_email) && (!in_top_email || !*in_top_email)) {
+            const char *cur_id_token = json_string_value(json_object_get(existing, "id_token"));
+            char *cur_email = cur_id_token ? codex_jwt_email(cur_id_token) : NULL;
+            const char *in_id_token = json_string_value(json_object_get(account, "id_token"));
+            char *in_email = in_id_token ? codex_jwt_email(in_id_token) : NULL;
+            int cur_has_email = cur_email && *cur_email;
+            int in_matches = in_email && cur_has_email && strcmp(cur_email, in_email) == 0;
+            free(cur_email);
+            free(in_email);
+            if (cur_has_email && !in_matches)
+                existing = NULL;
+        }
+    }
     if (!existing) {
         existing = json_object();
         json_array_append_new(array, existing);

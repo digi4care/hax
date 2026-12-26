@@ -558,6 +558,13 @@ int agent_session_prepare_resumed(struct agent_session *session, struct provider
                                   struct transcript_log *transcript, struct agent_resumed *out)
 {
     memset(out, 0, sizeof(*out));
+    /* Apply a saved account only to the same canonical route that recorded it: under a CLI
+     * provider override another route's pool key must never rebind this provider's pool. */
+    const char *live_route = provider ? provider_stable_id(provider) : NULL;
+    int same_route =
+        live_route && recorded->provider && *recorded->provider &&
+        strcmp(recorded->provider, "none") != 0 &&
+        strcmp(provider_canonical_id(live_route), provider_canonical_id(recorded->provider)) == 0;
     /* A recorded account is a preferred start, not a hard pin: failover may move serving later,
      * but a temporarily unreachable saved credential fails closed before touching the log. */
     if (same_route && recorded->account && *recorded->account) {

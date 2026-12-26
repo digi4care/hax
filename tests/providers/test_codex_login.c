@@ -702,6 +702,46 @@ done_setup:
     free(key_a);
 }
 
+static void test_ac2_refresh_conflicting_email_preserves_identity(void)
+{
+    char *id_old = make_jwt("{\"email\":\"alice@example.com\",\"https://api.openai.com/"
+                            "auth\":{\"chatgpt_account_id\":\"acct-A\"}}");
+    char *id_conflict = make_jwt("{\"email\":\"bob@example.com\",\"https://api.openai.com/"
+                                 "auth\":{\"chatgpt_account_id\":\"acct-A\"}}");
+    char *key_a = codex_account_pool_key("alice@example.com", "acct-A");
+    EXPECT(id_old && id_conflict && key_a);
+    if (!id_old || !id_conflict || !key_a) {
+        free(id_old);
+        free(id_conflict);
+        free(key_a);
+        return;
+    }
+
+    json_t *acct = json_pack("{s:s,s:s,s:s,s:s}", "account_id", "acct-A", "access_token", "at-old",
+                             "refresh_token", "rt-old", "id_token", id_old);
+    json_t *entry = codex_accounts_entry_upsert(NULL, acct);
+    json_object_set_new(entry, "active_account_id", json_string(key_a));
+    const char *id_before =
+        json_string_value(json_object_get(codex_accounts_entry_find(entry, key_a), "id_token"));
+
+    char *body = xasprintf("{\"access_token\":\"at-fresh\",\"refresh_token\":\"rt-rotated\","
+                           "\"id_token\":\"%s\"}",
+                           id_conflict);
+    json_t *target = codex_accounts_entry_find(entry, key_a);
+    int rc = codex_login_apply_refresh(target, body);
+    EXPECT(rc == 0);
+    EXPECT_STR_EQ(json_string_value(json_object_get(target, "access_token")), "at-fresh");
+    EXPECT_STR_EQ(json_string_value(json_object_get(target, "refresh_token")), "rt-rotated");
+    /* conflicting email must NOT overwrite stored id_token */
+    EXPECT_STR_EQ(json_string_value(json_object_get(target, "id_token")), id_before);
+
+    free(body);
+    json_decref(entry);
+    free(id_old);
+    free(id_conflict);
+    free(key_a);
+}
+
 static void seed_one_account_store(const char *email, const char *acct_id, long exp_at,
                                    const char *rt);
 

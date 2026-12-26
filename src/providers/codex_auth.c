@@ -224,7 +224,13 @@ int codex_auth_equal(const struct codex_auth *a, const struct codex_auth *b)
 
 int codex_auth_same_account(const struct codex_auth *a, const struct codex_auth *b)
 {
-    return same_string(a->account_id, b->account_id);
+    if (!same_string(a->account_id, b->account_id))
+        return 0;
+    /* Workspace siblings can share chatgpt-account-id: a known email identity mismatch
+     * (on either side) means different users, never the same account. */
+    if ((a->email && *a->email) || (b->email && *b->email))
+        return a->email && b->email && *a->email && *b->email && strcmp(a->email, b->email) == 0;
+    return 1;
 }
 
 const char *codex_auth_status_reason(enum codex_auth_status status)
@@ -747,6 +753,15 @@ static void sync_pool_cred(struct codex_auth_session *session)
     if (session->sel.current == SIZE_MAX || session->sel.current >= session->pool.count)
         return;
     struct codex_account_cred *cred = &session->pool.accounts[session->sel.current];
+    /* Never write one account's tokens into another account's pool row when current or the
+     * live auth drifted apart. */
+    if (!session->auth.access_token || !*session->auth.access_token || !session->auth.account_id ||
+        !cred->account_id || strcmp(cred->account_id, session->auth.account_id) != 0)
+        return;
+    if ((session->auth.email && *session->auth.email) || (cred->email && *cred->email)) {
+        if (!session->auth.email || !cred->email || strcmp(cred->email, session->auth.email) != 0)
+            return;
+    }
     free(cred->access_token);
     cred->access_token = xstrdup(session->auth.access_token);
     free(cred->refresh_token);
@@ -797,8 +812,25 @@ static int codex_auth_prepare(void *auth, int allow_refresh, http_tick_cb tick, 
             } else if (fr == CODEX_REFRESH_REJECTED) {
                 if (session->sel.current == SIZE_MAX || session->sel.current >= session->pool.count)
                     sync_current_account(session);
-                if (session->sel.current < session->pool.count)
-                    session->pool.accounts[session->sel.current].needs_relogin = 1;
+                size_t from = session->sel.current;
+                if (from < session->pool.count)
+                    session->pool.accounts[from].needs_relogin = 1;
+                /* Never serve a definitively rejected credential: switch an unpinned session
+                 * to a healthy sibling when available, otherwise report the login dead. */
+                if (!session->sel.pin_explicit) {
+                    struct pool_hooks hooks = session_pool_hooks(session);
+                    size_t next = from != SIZE_MAX ? pool_next_usable(&hooks, from)
+                                                   : pool_first_usable_from(&hooks, 0);
+                    if (next != SIZE_MAX) {
+                        adopt_pool_account(session, next);
+                        set_pool_binding(session, next);
+                        session->relogin_rejected = 0;
+                        return 0;
+                    }
+                }
+                /* Keep the request path alive so /usage and chat send the current token and
+                 * report the account-specific rejection from their own 401 recovery. */
+                session->relogin_rejected = 1;
             }
         }
     } else {

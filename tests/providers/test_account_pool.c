@@ -2,6 +2,7 @@
 #include <jansson.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -111,6 +112,27 @@ static void test_key_encode_decode_and_codex_parity(void)
     }
 }
 
+static void test_pool_key_decode_size_max_len_rejected(void)
+{
+    char key[128];
+    snprintf(key, sizeof(key), "%zu:x|y", (size_t)SIZE_MAX);
+    char *email = (char *)0x1;
+    char *aid = (char *)0x1;
+    EXPECT(pool_key_decode(key, &email, &aid) == -1);
+    EXPECT(email == NULL);
+    EXPECT(aid == NULL);
+    free(email);
+    free(aid);
+
+    char *enc = pool_key_encode("alice@example.com", "W1");
+    char *e = NULL, *a = NULL;
+    EXPECT(pool_key_decode(enc, &e, &a) == 0);
+    EXPECT_STR_EQ(e, "alice@example.com");
+    EXPECT_STR_EQ(a, "W1");
+    free(e);
+    free(a);
+    free(enc);
+}
 /* ---------- target resolution fixtures ---------- */
 
 struct target_row {

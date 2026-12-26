@@ -573,16 +573,55 @@ void agent_resume_session(struct agent_state *state, const char *path)
         return;
     }
 
-    /* Verify the saved preferred binding on an isolated temporary provider before closing the
-     * prior log, finalizing tasks or adopting history. An unavailable account aborts resume
-     * without touching state->provider's auth session, log or history. */
-    if (loaded.meta.account && *loaded.meta.account) {
-        const char *target_id =
-            (loaded.meta.provider && strcmp(loaded.meta.provider, "none") != 0)
-                ? provider_canonical_id(loaded.meta.provider)
-                : (state->provider ? provider_stable_id(state->provider) : NULL);
-        const struct provider_def *def = target_id ? provider_find(target_id) : NULL;
-        struct provider *temp_provider = def ? provider_construct_unwarmed(def) : NULL;
+    /* Build and bind a fresh candidate provider BEFORE closing the prior log, finalizing tasks,
+     * replacing history or touching state->provider's credential. A fresh candidate also carries
+     * none of the departing session's hard pin. Any construction or refresh failure below leaves
+     * (old provider, old credential, old history, old log, resume_reason) intact. */
+    const char *target_id =
+        (loaded.meta.provider && *loaded.meta.provider && strcmp(loaded.meta.provider, "none") != 0)
+            ? provider_canonical_id(loaded.meta.provider)
+            : (state->provider ? provider_stable_id(state->provider) : NULL);
+    struct config_snapshot *snapshot = config_snapshot_take();
+    char *restore_error = NULL;
+    if (config_restore_selection(CONFIG_TIER_RUN, loaded.meta.provider, loaded.meta.model,
+                                 loaded.meta.effort, loaded.meta.preset, &restore_error) != 0) {
+        /* A missing preset does not prevent restoring its recorded provider and model. */
+        ui_note("%s — resuming without it",
+                restore_error ? restore_error : "preset failed to apply");
+        disp_sync_external_line(&state->render->disp);
+    }
+    free(restore_error);
+
+    const char *restored_id = config_str("provider");
+    if (!restored_id || !*restored_id)
+        restored_id = target_id;
+    const struct provider_def *def = restored_id ? provider_find(restored_id) : NULL;
+    if (!def && target_id)
+        def = provider_find(target_id);
+    if (!def) {
+        ui_error("cannot resume: unknown provider '%s'", restored_id ? restored_id : "?");
+        config_snapshot_restore(snapshot);
+        session_loaded_free(&loaded);
+        disp_sync_external_line(&state->render->disp);
+        return;
+    }
+    struct provider *candidate = provider_construct(def);
+    if (!candidate) {
+        ui_error("cannot resume: provider '%s' could not be initialized",
+                 def->id ? def->id : restored_id);
+        config_snapshot_restore(snapshot);
+        session_loaded_free(&loaded);
+        disp_sync_external_line(&state->render->disp);
+        return;
+    }
+
+    const char *candidate_route = provider_stable_id(candidate);
+    int bind_account = loaded.meta.account && *loaded.meta.account && loaded.meta.provider &&
+                       *loaded.meta.provider && strcmp(loaded.meta.provider, "none") != 0 &&
+                       candidate_route &&
+                       strcmp(provider_canonical_id(candidate_route),
+                              provider_canonical_id(loaded.meta.provider)) == 0;
+    if (bind_account) {
         enum provider_preferred_result preferred =
             provider_set_preferred_account(candidate, loaded.meta.account);
         if (preferred == PROVIDER_PREFERRED_UNAVAILABLE) {
@@ -1233,6 +1272,15 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options)
             return_unsent_prompt(&render, input, line);
             free(line);
             continue;
+        }
+
+        /* Select this turn's round-robin credential BEFORE pre-send compaction so compaction
+         * and the model POST run on the same account. Loop skips its own advance for this send
+         * when this send is one that rotates (continued == 0 after compaction); a clean-tail
+         * continuation without rotation stays on the current credential throughout. */
+        if (*line || agent_session_resume_tail(&session) != AGENT_RESUME_TAIL_CLEAN) {
+            provider_begin_user_turn(current_provider);
+            agent_loop_note_user_turn_begun();
         }
 
         /* Compact before appending the prompt rather than when a user turn ends: only a send
