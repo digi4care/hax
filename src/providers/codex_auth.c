@@ -822,6 +822,18 @@ static int codex_auth_prepare(void *auth, int allow_refresh, http_tick_cb tick, 
                     size_t next = from != SIZE_MAX ? pool_next_usable(&hooks, from)
                                                    : pool_first_usable_from(&hooks, 0);
                     if (next != SIZE_MAX) {
+                        const char *failed_label =
+                            from < session->pool.count
+                                ? session_pool_label_cb(session, from)
+                                : codex_account_label(session->auth.email,
+                                                      session->auth.account_id);
+                        char *failed_owned = xstrdup(failed_label);
+                        const char *next_label = session_pool_label_cb(session, next);
+                        char *notice =
+                            xasprintf("codex: account %s session expired — refresh rejected; "
+                                      "switched to account %s",
+                                      failed_owned, next_label);
+                        free(failed_owned);
                         adopt_pool_account(session, next);
                         set_pool_binding(session, next);
                         pool_state_push_notice(&session->sel, notice);
