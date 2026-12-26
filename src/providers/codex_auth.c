@@ -115,7 +115,10 @@ static enum codex_auth_status cred_to_auth(const struct codex_account_cred *cred
     auth->refresh_token = xstrdup(cred->refresh_token);
     auth->account_id = xstrdup(cred->account_id);
     auth->email = cred->email ? xstrdup(cred->email) : NULL;
-    auth->source = CODEX_AUTH_SOURCE_HAX;
+    /* A pool row without a refresh grant is a borrowed CLI credential, never a
+     * hax-managed store login (store rows always carry refresh_token). */
+    auth->source = cred->refresh_token && *cred->refresh_token ? CODEX_AUTH_SOURCE_HAX
+                                                               : CODEX_AUTH_SOURCE_CODEX_CLI;
     return CODEX_AUTH_OK;
 }
 
@@ -436,7 +439,10 @@ static void adopt_pool_account(struct codex_auth_session *session, size_t index)
         .account_id = xstrdup(session->pool.accounts[index].account_id),
         .email = session->pool.accounts[index].email ? xstrdup(session->pool.accounts[index].email)
                                                      : NULL,
-        .source = CODEX_AUTH_SOURCE_HAX,
+        .source = session->pool.accounts[index].refresh_token &&
+                          *session->pool.accounts[index].refresh_token
+                      ? CODEX_AUTH_SOURCE_HAX
+                      : CODEX_AUTH_SOURCE_CODEX_CLI,
     };
     session->sel.current = index;
     session->pool.active = index;
@@ -444,11 +450,6 @@ static void adopt_pool_account(struct codex_auth_session *session, size_t index)
     session->auth_stale = 0;
     session->relogin_rejected = 0;
     session->auth_refreshed_stream = 0;
-}
-
-static void set_rotation_notice(struct codex_auth_session *session, size_t index)
-{
-    pool_state_queue_switch_notice(&session->sel, session_pool_label_cb(session, index));
 }
 
 /* Credential-quota failover: rotate only on an allow-listed 429 usage-limit marker (never on
@@ -464,27 +465,6 @@ static int codex_auth_failover(void *auth, const struct http_quota_evidence *evi
 
     /* Report pool exhaustion only for this response's exhausted failover pass. */
     session->sel.pool_exhausted = 0;
-    /* A repeat 401 after this turn's forced refresh already renewed the current token means the
-     * renewed credential itself is rejected. Unpinned sessions fall back to a healthy sibling
-     * once (bounded: flag cleared on switch) without touching pins or store bindings. */
-    if (evidence && evidence->status == 401) {
-        if (!session->auth_refreshed_stream || session->sel.pin_explicit ||
-            session->auth.source != CODEX_AUTH_SOURCE_HAX || session->pool.count == 0)
-            return 0;
-        if (session->sel.current == SIZE_MAX || session->sel.current >= session->pool.count)
-            sync_current_account(session);
-        struct pool_hooks hooks = session_pool_hooks(session);
-        size_t from = session->sel.current;
-        size_t next =
-            from != SIZE_MAX ? pool_next_usable(&hooks, from) : pool_first_usable_from(&hooks, 0);
-        if (next == SIZE_MAX)
-            return 0;
-        session->auth_refreshed_stream = 0;
-        adopt_pool_account(session, next);
-        set_pool_binding(session, next);
-        set_rotation_notice(session, next);
-        return 1;
-    }
     if (codex_classify_quota(evidence) != CODEX_QUOTA_CREDENTIAL_ELIGIBLE)
         return 0;
     if (session->sel.pin_explicit || !session->route_quota_failover ||
@@ -642,15 +622,18 @@ static enum provider_preferred_result codex_auth_set_preferred(void *auth, const
     }
 
     if (parsed == 1 && account_id) {
-        size_t matches[session->pool.count ? session->pool.count : 1];
         size_t nmatches = 0;
+        size_t first_match = SIZE_MAX;
         for (size_t i = 0; i < session->pool.count; i++) {
             if (session_pool_pinnable_cb(session, i) &&
-                strcmp(session->pool.accounts[i].account_id, account_id) == 0)
-                matches[nmatches++] = i;
+                strcmp(session->pool.accounts[i].account_id, account_id) == 0) {
+                if (first_match == SIZE_MAX)
+                    first_match = i;
+                nmatches++;
+            }
         }
         if (nmatches == 1) {
-            size_t idx = matches[0];
+            size_t idx = first_match;
             free(email);
             free(account_id);
             enum provider_preferred_result rc = adopt_preferred_account(session, idx);
@@ -659,11 +642,12 @@ static enum provider_preferred_result codex_auth_set_preferred(void *auth, const
             return fallback_missing_account(session);
         }
         if (nmatches > 1) {
-            size_t chosen = matches[0];
+            size_t chosen = first_match;
             size_t def = store_active_pool_index(session);
-            for (size_t i = 0; i < nmatches; i++) {
-                if (matches[i] == def) {
-                    chosen = def;
+            for (size_t i = 0; i < session->pool.count; i++) {
+                if (i == def && session_pool_pinnable_cb(session, i) &&
+                    strcmp(session->pool.accounts[i].account_id, account_id) == 0) {
+                    chosen = i;
                     break;
                 }
             }

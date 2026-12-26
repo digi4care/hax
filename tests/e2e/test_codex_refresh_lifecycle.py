@@ -432,12 +432,13 @@ def test_r4_rtx06_uses_locked_store_refresh_token_not_stale_memory() -> None:
             term.record_output()
             term.type("second-turn-after-external-rotation")
             term.send("Enter")
+            out2 = b""
             try:
-                term.wait_output(b"Hello", count=1, timeout=8)
-                time.sleep(0.4)
+                out2 = term.wait_output(b"login expired", timeout=10)
                 ok2 = True
             except Exception:
                 ok2 = False
+            time.sleep(0.8)
             pane2 = term.screen()
         finally:
             term.send("C-c")
@@ -465,9 +466,18 @@ def test_r4_rtx06_uses_locked_store_refresh_token_not_stale_memory() -> None:
             )
         if "refresh_token_reused" in pane2:
             problems.append("session hit 'refresh_token_reused' by replaying superseded token")
+        if "switched to account" in pane2:
+            problems.append(
+                "turn 2 failed over to a sibling account despite the no-failover-on-401 policy"
+            )
+        if b"Hello" in out2:
+            problems.append(
+                "turn 2 unexpectedly produced an assistant reply "
+                "(sibling failover) instead of ending in 401"
+            )
         if not ok2:
             problems.append(
-                "second prompt failed instead of refreshing with rotated store token "
+                "second turn did not settle on 'login expired' error after the 401 "
                 f"(refresh_events={fake.refresh_events!r}):\n{pane2[-1200:]}"
             )
 

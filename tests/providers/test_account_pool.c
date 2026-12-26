@@ -866,9 +866,12 @@ static void test_pool_classifier_codex_workspace_usage_profile(void)
     EXPECT(pool_classifier_match(profile, "X-CODEX-RATE-LIMIT-REACHED-TYPE", &ev) == 0);
 }
 
+static void test_pool_key_decode_size_max_len_rejected(void);
+
 int main(void)
 {
     test_key_encode_decode_and_codex_parity();
+    test_pool_key_decode_size_max_len_rejected();
     test_target_resolution_precedence_and_ambiguity();
     test_json_helpers_and_capability_headers();
     test_capability_flags_contract_and_classifier_profiles();

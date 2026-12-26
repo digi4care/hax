@@ -41,7 +41,9 @@ notes (see [docs/releasing.md](docs/releasing.md)).
 
 - A ChatGPT login whose token refresh is rejected stays in `auth.json` marked `needs re-login`
   instead of being deleted. Unpinned sessions fall back to a healthy pool account with a notice,
-  while hard-pinned sessions fail naming that account; signing in again restores it.
+  while hard-pinned sessions fail naming that account; signing in again restores it. A repeated
+  401 after a successful token refresh never switches to another account or workspace: hax keeps
+  the current account and reports the authentication failure.
 
 ## [0.8.0] - 2026-12-22
 

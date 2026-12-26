@@ -1316,6 +1316,7 @@ int main(void)
     test_entry_from_exchange_rejects_incomplete();
     test_apply_refresh_merges();
     test_apply_refresh_missing_email_preserves_pool_key();
+    test_ac2_refresh_conflicting_email_preserves_identity();
     test_token_as_fresh();
     test_refresh_rejected();
     test_cm03_install_login_entry();

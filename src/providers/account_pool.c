@@ -66,7 +66,8 @@ int pool_key_decode(const char *key, char **email_out, char **account_id_out)
         return -1;
 
     const char *email = colon + 1;
-    if (strlen(email) < len + 1 || email[len] != '|' || !email[len + 1])
+    size_t remaining = strlen(email);
+    if (len >= remaining || email[len] != '|' || !email[len + 1])
         return -1;
 
     if (email_out)

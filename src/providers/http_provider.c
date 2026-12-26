@@ -1613,6 +1613,15 @@ static int http_provider_stream(struct provider *base, const struct context *con
         return -1;
     }
 
+    /* A pooled request's auth scheme follows the wire resolved for THIS model (e.g. model_apis
+     * routing to Anthropic Messages), not the provider's default wire. */
+    if (provider->auth.ops == &KEY_POOL_OPS)
+        ((struct key_pool *)provider->auth.state)->messages_scheme =
+            wire == &WIRE_ANTHROPIC_MESSAGES;
+    else if (provider->auth.ops == &STORE_POOL_OPS)
+        ((struct store_pool *)provider->auth.state)->messages_scheme =
+            wire == &WIRE_ANTHROPIC_MESSAGES;
+
     if (provider->auth.ops) {
         if (provider->auth.ops->prepare(provider->auth.state, 1, tick, tick_user) != 0) {
             char *message;

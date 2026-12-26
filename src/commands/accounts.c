@@ -663,10 +663,17 @@ static enum cred_store_verdict accounts_remove_transaction(json_t *entry, json_t
     const char *token = json_string_value(json_object_get(account, "refresh_token"));
     if (token && *token)
         ctx->refresh_token = xstrdup(token);
-    json_t *next = codex_accounts_entry_remove(entry, ctx->pool_key);
+    int removed = 0, last = 0;
+    json_t *next = codex_accounts_entry_remove_checked(entry, ctx->pool_key, &removed, &last);
+    if (!removed) {
+        json_decref(next);
+        return CRED_STORE_KEEP;
+    }
     ctx->removed = 1;
-    if (!next)
+    if (last || !next) {
+        json_decref(next);
         return CRED_STORE_REMOVE;
+    }
     *replacement = next;
     return CRED_STORE_WRITE;
 }
@@ -711,6 +718,11 @@ static void accounts_remove(struct agent_state *state, const struct accounts_rou
 
     struct accounts_remove_ctx ctx = {.pool_key = resolved_key};
     int updated = cred_store_update(CODEX_PROVIDER_ID, accounts_remove_transaction, &ctx);
+    int removed_live = 0;
+    if (current_provider_is_codex(state)) {
+        const char *live_key = provider_account_id(state->provider);
+        removed_live = live_key && strcmp(live_key, resolved_key) == 0;
+    }
     free(resolved_key);
     if (updated < 0) {
         char *path = cred_store_file_path();
@@ -737,8 +749,13 @@ static void accounts_remove(struct agent_state *state, const struct accounts_rou
         ui_note("could not revoke the token server-side — it expires on its own");
     free(ctx.refresh_token);
 
-    if (current_provider_is_codex(state))
+    /* Removing a different account must never clear a pin to another account or reload the
+     * live session onto the store default; reload only when the removed account was serving. */
+    if (current_provider_is_codex(state) && removed_live) {
+        provider_pin_account(state->provider, NULL);
         codex_provider_reload_auth(state->provider);
+        record_account_binding(state);
+    }
 }
 
 /* /accounts pin <account> binds the live codex session to one stored account until unpin or

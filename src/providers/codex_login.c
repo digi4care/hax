@@ -315,6 +315,7 @@ struct refresh_tx {
     const char *current_access_token;
     const char *current_refresh_token;
     const char *current_pool_key;
+    const char *current_email;
     int force;
     http_tick_cb tick;
     void *tick_user;
@@ -323,6 +324,7 @@ struct refresh_tx {
     int ran;         /* out: the transaction reached its decision (the lock was acquired) */
     int transient;   /* out: the failure was retryable rather than a rejected login */
     int rejected;    /* out: the grant was definitively rejected (entry kept, needs_relogin) */
+    char *spent_refresh_token; /* out: heap copy of the store refresh grant actually submitted */
 };
 
 int codex_login_refresh_rejected(long http_status, const char *body)
@@ -393,8 +395,10 @@ static enum cred_store_verdict refresh_transaction(json_t *entry, json_t **repla
         return CRED_STORE_KEEP;
     }
 
+    /* Always spend the locked store row's refresh grant, never a possibly stale in-memory one. */
     (void)entry_as_fresh;
     const char *refresh_token = entry_refresh;
+    tx->spent_refresh_token = xstrdup(refresh_token);
     trace_register_secret(refresh_token);
     char *request_body =
         dump_compact(json_pack("{s:s, s:s, s:s}", "client_id", CODEX_OAUTH_CLIENT_ID, "grant_type",
@@ -464,6 +468,7 @@ enum codex_refresh_result codex_login_ensure_fresh(struct codex_auth *auth, int 
         .current_access_token = auth->access_token,
         .current_refresh_token = auth->refresh_token,
         .current_pool_key = pool_key,
+        .current_email = auth->email,
         .force = force,
         .tick = tick,
         .tick_user = tick_user,
@@ -472,11 +477,13 @@ enum codex_refresh_result codex_login_ensure_fresh(struct codex_auth *auth, int 
     if (tx.rejected) {
         if (tx.adopted)
             json_decref(tx.adopted);
+        free(tx.spent_refresh_token);
         free(pool_key);
         return CODEX_REFRESH_REJECTED;
     }
     if (!tx.adopted) {
         /* An unacquired lock is an environment hiccup, not a verdict on the login. */
+        free(tx.spent_refresh_token);
         free(pool_key);
         return tx.transient || !tx.ran ? CODEX_REFRESH_TRANSIENT : CODEX_REFRESH_DEAD;
     }
@@ -489,6 +496,7 @@ enum codex_refresh_result codex_login_ensure_fresh(struct codex_auth *auth, int 
         free(path);
     }
 
+    free(tx.spent_refresh_token);
     struct codex_auth refreshed;
     json_t *adopted_account =
         tx.current_pool_key ? codex_accounts_entry_find(tx.adopted, tx.current_pool_key) : NULL;
@@ -1003,22 +1011,44 @@ static enum cred_store_verdict logout_transaction(json_t *entry, json_t **replac
         active = json_string_value(json_object_get(entry, "account_id"));
     if (!active || !*active) {
         json_t *array = json_object_get(entry, "accounts");
-        if (json_is_array(array) && json_array_size(array) > 0)
-            active = json_string_value(json_object_get(json_array_get(array, 0), "account_id"));
+        if (json_is_array(array) && json_array_size(array) > 0) {
+            json_t *row0 = json_array_get(array, 0);
+            active = json_string_value(json_object_get(row0, "account_id"));
+        }
+    }
+    if (!active || !*active) {
+        json_t *array = json_object_get(entry, "accounts");
+        if (json_is_array(array) && json_array_size(array) == 0) {
+            logout->removed = 1;
+            return CRED_STORE_REMOVE;
+        }
+        return CRED_STORE_KEEP;
     }
 
-    json_t *removed_account = active ? codex_accounts_entry_find(entry, active) : NULL;
-    const char *token = removed_account
-                            ? json_string_value(json_object_get(removed_account, "refresh_token"))
-                            : json_string_value(json_object_get(entry, "refresh_token"));
+    json_t *removed_account = codex_accounts_entry_find(entry, active);
+    if (!removed_account)
+        return CRED_STORE_KEEP;
+
+    /* Remove only the active account; a sibling account takes over as active. Distinguish
+     * OOM (removed stays 0) from removing the final account (last set) so OOM never deletes
+     * the whole store entry. */
+    int removed = 0, last = 0;
+    json_t *next = codex_accounts_entry_remove_checked(entry, active, &removed, &last);
+    if (!removed) {
+        json_decref(next);
+        return CRED_STORE_KEEP;
+    }
+
+    const char *token = json_string_value(json_object_get(removed_account, "refresh_token"));
     if (token && *token)
         logout->refresh_token = xstrdup(token);
-
-    /* Remove only the active account; a sibling account takes over as active. */
-    json_t *next = active ? codex_accounts_entry_remove(entry, active) : NULL;
     logout->removed = 1;
-    if (!next)
+    if (last) {
+        json_decref(next);
         return CRED_STORE_REMOVE;
+    }
+    if (!next)
+        return CRED_STORE_KEEP;
     *replacement = next;
     return CRED_STORE_WRITE;
 }

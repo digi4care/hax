@@ -122,7 +122,9 @@ void codex_accounts_entry_migrate(json_t *entry);
  * token/note/custom fields on an existing row are preserved; a new row receives the present
  * fields. Makes it active with its final canonical pool key as
  * active_account_id, clears needs_relogin, and returns the owned deep-copied entry. Sibling rows
- * are untouched; `entry` may be NULL or lack legacy credentials. */
+ * are untouched; `entry` may be NULL or lack legacy credentials. An upsert that would pair
+ * tokens with a row carrying a known email identity but no (or a different) incoming email is
+ * refused with NULL. */
 json_t *codex_accounts_entry_upsert(json_t *entry, const json_t *account);
 
 /* Remove the first account matching canonical pool key `account_id` (bare account_id fallback)
@@ -130,6 +132,16 @@ json_t *codex_accounts_entry_upsert(json_t *entry, const json_t *account);
  * account is absent, and NULL when the entry is NULL or the last account was removed (the
  * caller maps NULL to deleting the whole entry). */
 json_t *codex_accounts_entry_remove(json_t *entry, const char *account_id);
+
+/* Same removal as codex_accounts_entry_remove, but distinguishes the "remove provider entry"
+ * signal from OOM and absence for callers mapping NULL to CRED_STORE_REMOVE. `*removed_out`
+ * (when non-NULL) is set to 1 only when a matching account was actually removed and 0 on
+ * absence, invalid input, or allocation failure; `*last_out` (when non-NULL) is set to 1 when
+ * that removal consumed the final account (or legacy non-array entry) and the function
+ * returns NULL as the removal signal. A non-NULL return must still be written via
+ * CRED_STORE_WRITE. */
+json_t *codex_accounts_entry_remove_checked(json_t *entry, const char *account_id, int *removed_out,
+                                            int *last_out);
 
 /* Set the entry's active account. Returns 0 when the account exists, -1 otherwise with the entry
  * unchanged. Migrates a legacy entry to the pool shape. */

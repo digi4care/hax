@@ -584,29 +584,33 @@ void agent_resume_session(struct agent_state *state, const char *path)
         const struct provider_def *def = target_id ? provider_find(target_id) : NULL;
         struct provider *temp_provider = def ? provider_construct_unwarmed(def) : NULL;
         enum provider_preferred_result preferred =
-            temp_provider ? provider_set_preferred_account(temp_provider, loaded.meta.account)
-                          : PROVIDER_PREFERRED_OK;
-        if (temp_provider)
-            temp_provider->destroy(temp_provider);
+            provider_set_preferred_account(candidate, loaded.meta.account);
         if (preferred == PROVIDER_PREFERRED_UNAVAILABLE) {
+            candidate->destroy(candidate);
+            config_snapshot_restore(snapshot);
             ui_error(AGENT_RESUME_UNAVAILABLE_ERROR_FMT, loaded.meta.account);
             session_loaded_free(&loaded);
             disp_sync_external_line(&state->render->disp);
             return;
         }
+        /* Drop preflight fallback notices; prepare_resumed rebinds once after commit and its
+         * notice is drained once below. */
+        char *preflight_notice;
+        while ((preflight_notice = provider_take_notice(candidate)) != NULL)
+            free(preflight_notice);
     }
 
-    /* Resolve tasks into the conversation being left while its logs still record it. */
+    /* Candidate and its credential are ready; from here the switch commits. */
+    config_snapshot_free(snapshot);
     finalize_tasks(state);
 
-    /* Close the prior log before restoring settings so it cannot record the switch. */
+    /* Close the prior log before applying settings so it cannot record the switch. */
     session_log_close(state->session_log);
     state->session_log = NULL;
 
     /* Restore settings before swapping history so announcements are framed against the
      * conversation being left and new logs use the restored system prompt and model. */
-    select_restore_session(state, loaded.meta.provider, loaded.meta.model, loaded.meta.effort,
-                           loaded.meta.preset);
+    state->ops->apply_settings(state, candidate, APPLY_BANNER_WHEN_EMPTY);
 
     /* Keep tracked temporary files when replacing history; resumable branches may share paths. */
     agent_session_adopt(session, &loaded);
@@ -616,12 +620,11 @@ void agent_resume_session(struct agent_state *state, const char *path)
     int prepared = agent_session_prepare_resumed(session, state->provider, path, &loaded.meta,
                                                  state->transcript, &resumed);
     if (prepared != 0) {
-        /* Unreachable after a clean preflight unless the store or binding changed in between. */
+        /* Candidate already serves the bound account above, so history and credential still
+         * match; only recording the resumed tail could not be reopened. */
         clear_resume_state(state);
         ui_error(AGENT_RESUME_UNAVAILABLE_ERROR_FMT,
                  loaded.meta.account ? loaded.meta.account : "");
-        ui_note("the conversation was replaced in memory, but session recording is off — retry "
-                "/resume once the account is reachable");
         session_loaded_free(&loaded);
         disp_sync_external_line(&state->render->disp);
         return;

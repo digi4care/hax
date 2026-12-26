@@ -684,6 +684,15 @@ int oneshot_run(struct provider *provider, const char *prompt, const struct hax_
      * run_user_turn to record. */
     enum agent_signal startup_stop = agent_interrupt_signal();
     enum agent_signal stop = startup_stop == AGENT_SIGNAL_ABORT ? startup_stop : AGENT_SIGNAL_NONE;
+    /* Rotate the turn's credential once BEFORE pre-send compaction when this run will rotate,
+     * and tell the loop not to advance a second time; non-rotating continuations stay on the
+     * current credential for both compaction and the model POST. */
+    if (startup_stop == AGENT_SIGNAL_NONE &&
+        (prompt || agent_session_resume_tail(&state.session) != AGENT_RESUME_TAIL_CLEAN)) {
+        provider_begin_user_turn(state.provider);
+        agent_loop_note_user_turn_begun();
+    }
+
     /* The REPL's compaction before a send: the loop compacts only at seams it reaches itself,
      * so a resumed record over the threshold is compacted here. */
     if (startup_stop == AGENT_SIGNAL_NONE && compact_due(&state.session, state.provider, prompt)) {

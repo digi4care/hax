@@ -452,11 +452,19 @@ static void loop_run_active(const struct agent_loop_params *params,
     }
 }
 
+static int user_turn_begun_by_frontend;
+
+void agent_loop_note_user_turn_begun(void)
+{
+    user_turn_begun_by_frontend = 1;
+}
+
 void agent_loop_run(const struct agent_loop_params *params, struct agent_loop_result *result)
 {
     keepawake_acquire();
-    if (!params->continued)
+    if (!params->continued && !user_turn_begun_by_frontend)
         provider_begin_user_turn(params->provider);
+    user_turn_begun_by_frontend = 0;
     loop_run_active(params, result);
     keepawake_release();
 }

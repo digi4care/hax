@@ -1371,6 +1371,76 @@ static void test_upsert_composite_key_and_id_token_edges(void)
     json_decref(next);
 }
 
+static void test_ac2_upsert_identity_no_silent_pairing(void)
+{
+    /* Alice exists with email identity. Bob (same account_id) arrives via upsert
+     * WITHOUT an email claim (bare pool_key). Must not silently pair Bob's
+     * access/refresh tokens onto Alice's id_token/pool key. */
+    json_t *alice = make_pool_account("W1", "alice@example.com", "alice");
+    json_t *entry = codex_accounts_entry_upsert(NULL, alice);
+    json_decref(alice);
+    EXPECT(entry != NULL);
+
+    /* Simulate Alice's row carrying her id_token (email). */
+    json_t *row = json_array_get(json_object_get(entry, "accounts"), 0);
+    const char *alice_id_token = json_string_value(json_object_get(row, "id_token"));
+    EXPECT(alice_id_token != NULL);
+
+    json_t *bob = make_pool_account("W1", NULL, "bob");
+    /* Bob has no email claim; upsert should refuse (ambiguous shared account_id)
+     * rather than overwrite Alice's row. */
+    json_t *next = codex_accounts_entry_upsert(entry, bob);
+    json_decref(bob);
+    /* Desired: NOT silently pairing Bob's tokens onto Alice's identity. Acceptable:
+     * refuse (NULL) or append a distinct row. Current buggy code overwrites in place. */
+    int paired = 0;
+    if (next != NULL) {
+        size_t n = json_array_size(json_object_get(next, "accounts"));
+        if (n == 1) {
+            json_t *r2 = json_array_get(json_object_get(next, "accounts"), 0);
+            const char *at = json_string_value(json_object_get(r2, "access_token"));
+            const char *it = json_string_value(json_object_get(r2, "id_token"));
+            if (at && strcmp(at, "at-bob") == 0 && it && strcmp(it, alice_id_token) == 0)
+                paired = 1;
+        }
+    }
+    EXPECT(!paired);
+
+    /* Entry must be byte-unchanged: Alice's id_token still present, access_token untouched. */
+    json_t *r = json_array_get(json_object_get(entry, "accounts"), 0);
+    EXPECT_STR_EQ(json_string_value(json_object_get(r, "access_token")), "at-alice");
+    EXPECT(json_object_get(r, "id_token") != NULL);
+    EXPECT_STR_EQ(json_string_value(json_object_get(r, "id_token")), alice_id_token);
+
+    json_decref(entry);
+}
+
+static void test_ac13_remove_nonmatch_no_delete(void)
+{
+    json_t *a = make_pool_account("W1", "alice@example.com", "a");
+    json_t *b = make_pool_account("W1", "bob@example.com", "b");
+    json_t *entry = codex_accounts_entry_upsert(NULL, a);
+    entry = codex_accounts_entry_upsert(entry, b);
+    json_decref(a);
+    json_decref(b);
+    EXPECT(entry != NULL);
+    EXPECT(json_array_size(json_object_get(entry, "accounts")) == 2);
+
+    /* Non-matching key never removes other rows. */
+    json_t *rem = codex_accounts_entry_remove(entry, "no-such-key");
+    EXPECT(rem == entry);
+    EXPECT(json_array_size(json_object_get(rem, "accounts")) == 2);
+    json_decref(rem);
+
+    /* Malformed/missing key handling never signals provider entry deletion. */
+    json_t *same = codex_accounts_entry_remove(entry, NULL);
+    EXPECT(same == entry);
+    json_decref(same);
+    EXPECT(codex_accounts_entry_remove(NULL, "W1") == NULL);
+
+    json_decref(entry);
+}
+
 int main(void)
 {
     test_pool_legacy();
@@ -1393,6 +1463,8 @@ int main(void)
     test_rotation_strategy_precedence_and_env();
     test_codex_accounts_alloc_fault_and_null_error_out();
     test_codex_accounts_explicit_false_flags_and_label_inline();
+    test_ac2_upsert_identity_no_silent_pairing();
+    test_ac13_remove_nonmatch_no_delete();
     test_upsert_composite_key_and_id_token_edges();
     T_REPORT();
     return 0;

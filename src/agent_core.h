@@ -227,4 +227,9 @@ void agent_finalize_tasks(struct agent_session *session, struct transcript_log *
 /* The latched interrupt requests as a stop signal. */
 enum agent_signal agent_interrupt_signal(void);
 
+/* Internal seam between frontends and agent_loop.c: a frontend that already ran
+ * provider_begin_user_turn() before pre-send compaction records it here so the next
+ * agent_loop_run() does not advance round-robin a second time for the same user send. */
+void agent_loop_note_user_turn_begun(void);
+
 #endif /* HAX_AGENT_CORE_H */

@@ -89,10 +89,11 @@ Refresh failures never delete a stored account:
 ### Token refresh, rotation, and quota failover
 
 Refreshing an expired access token after a 401/403 is separate from switching accounts on
-quota exhaustion. On a 401/403 from a hax-managed credential, hax refreshes that same account's
-token and retries it once; if the renewed token itself is still rejected with a 401 on an
-unpinned pooled session, hax falls back once to a healthy sibling with a switch notice rather
-than giving up immediately. A hard pin keeps failing on that account rather than switching.
+quota exhaustion and from a rejected refresh token grant (described above). On a 401/403 from
+a hax-managed credential, hax refreshes that same account's token and retries it once; if the
+refreshed request fails again with a 401, hax keeps that account and reports the authentication
+failure rather than switching accounts, on pinned and unpinned sessions alike. Sign in again
+for that account or switch accounts explicitly to continue.
 
 On a Codex pool of hax-managed logins, quota failover is enabled by Codex's built-in policy and
 moves serving to another usable pool account only on a non-midstream HTTP 429 carrying

@@ -413,7 +413,58 @@ static void test_model_wire_routing(void)
 }
 
 /* The def-declared Messages defaults reach the request: prefer-adaptive thinking gives a model
- * the catalog does not know adaptive (not a compat-safe budget) while a catalogued budget-only
+ * (restored). */
+/* Mixed-wire gateway with a credential POOL: default wire Chat, model_apis routes a model to
+ * Messages. The Messages request must still use x-api-key + anthropic-version, NOT Bearer. */
+static void test_model_wire_routing_pool(void)
+{
+    write_catalog_fixture();
+    struct loopback server = {
+        .response = "HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno",
+        .n_requests = 1,
+    };
+    int port = loopback_start(&server);
+    EXPECT(port > 0);
+    if (port <= 0)
+        return;
+
+    setenv("ZEN_POOL_KEY", "sk-pool", 1);
+    EXPECT(config_load("{\"providers\": {\"zen\": {\"api_key_pool_env\": \"ZEN_POOL_KEY\","
+                       " \"model_apis\": {\"claude-rule-*\": \"anthropic-messages\"}}},"
+                       " \"catalog\": {\"models\": {\"zen-test\": {}}}}") == 0);
+    char base_url[64];
+    snprintf(base_url, sizeof(base_url), "http://127.0.0.1:%d", port);
+    struct provider_def def = {
+        .id = "zen",
+        .api = "catalog",
+        .base_url = base_url,
+        .catalog_id = "zen-test",
+    };
+    struct provider *provider = http_provider_new(&def);
+    EXPECT(provider != NULL);
+    if (!provider) {
+        loopback_stop(&server);
+        unsetenv("ZEN_POOL_KEY");
+        EXPECT(config_load(NULL) == 0);
+        return;
+    }
+
+    struct item items[] = {{.kind = ITEM_USER_MESSAGE, .text = "hello"}};
+    struct context context = {.items = items, .n_items = 1};
+    struct error_log log = {0};
+    provider->stream(provider, &context, "claude-rule-1", log_error, &log, NULL, NULL);
+    loopback_stop(&server);
+
+    EXPECT(strncmp(server.requests[0], "POST /messages HTTP", 19) == 0);
+    EXPECT(strstr(server.requests[0], "x-api-key: sk-pool\r\n") != NULL);
+    EXPECT(strstr(server.requests[0], "anthropic-version: 2023-06-01\r\n") != NULL);
+    EXPECT(strstr(server.requests[0], "Authorization: Bearer") == NULL);
+
+    provider->destroy(provider);
+    unsetenv("ZEN_POOL_KEY");
+    EXPECT(config_load(NULL) == 0);
+}
+/* The catalog does not know adaptive (not a compat-safe budget) while a catalogued budget-only
  * ladder still gets budget, and prompt-cache markers come without the def asking for them.
  * Effort "none" has no Messages spelling, so it disables thinking instead of riding
  * output_config. A configured cache=false is the only thing that drops the markers. */
@@ -4245,6 +4296,7 @@ int main(void)
     test_metadata_api_override();
     test_parse_model_probes_listing();
     test_model_wire_routing();
+    test_model_wire_routing_pool();
     test_messages_defaults_follow_def();
     test_auth_source_stream();
     test_auth_source_logged_out();

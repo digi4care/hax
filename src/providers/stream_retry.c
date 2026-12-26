@@ -63,7 +63,11 @@ int stream_retry_run(const struct stream_retry *request, stream_cb callback, voi
             .rate_limit_marker = marker,
             .error_body = response.error_body,
         };
-        if (!response.cancelled && request->failover && failovers < max_failovers &&
+        /* A 429 quota failover requires a completed HTTP transfer; a transport-aborted
+         * response never proves the account's quota was exhausted. */
+        int completed_429 = response.status != 429 || result == 0;
+        if (!response.cancelled && completed_429 && request->failover &&
+            failovers < max_failovers &&
             request->failover(request->ctx, &evidence, tick, tick_user)) {
             failovers++;
             free(response.error_body);

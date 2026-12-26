@@ -250,6 +250,15 @@ static size_t capture_sse_header(char *data, size_t size, size_t count, void *us
     struct sse_request_state *state = user;
     size_t len = size * count;
 
+    /* A new HTTP status line (proxy CONNECT response, 1xx informational block, or the final
+     * response) starts a fresh header block: quota/retry markers from an earlier block must
+     * never be attributed to this response. */
+    if (len >= 5 && memcmp(data, "HTTP/", 5) == 0) {
+        state->rate_limit_reached_type[0] = '\0';
+        state->custom_quota_marker[0] = '\0';
+        state->retry_after_ms = 0;
+    }
+
     if (len >= sizeof(retry_after) - 1 &&
         strncasecmp(data, retry_after, sizeof(retry_after) - 1) == 0) {
         long delay_ms =

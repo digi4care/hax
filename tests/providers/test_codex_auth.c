@@ -2021,7 +2021,7 @@ static void test_ac5_session_recipes(void)
     free(cli_at);
     free(cli_id);
 
-    /* 3. recover FRESH via HTTPS token mock -> 401 failover sibling switch + set_rotation_notice,
+    /* 3. recover FRESH via HTTPS token mock -> second-401 failover returns 0,
      * then second failover without auth_refreshed_stream returns 0; recover REJECTED unpinned. */
     auth_home();
     seed_pool(emails, ids, 2, -120, keys);
@@ -2037,8 +2037,9 @@ static void test_ac5_session_recipes(void)
     int retried = 0;
     EXPECT(src.ops->recover(src.state, &retried, NULL, NULL) == 1);
     struct http_quota_evidence ev401 = {.status = 401};
-    EXPECT(src.ops->failover(src.state, &ev401, NULL, NULL) == 1);
+    EXPECT(src.ops->failover(src.state, &ev401, NULL, NULL) == 0);
     char *notice = src.ops->take_notice(src.state);
+    EXPECT(notice == NULL);
     free(notice);
     EXPECT(src.ops->failover(src.state, &ev401, NULL, NULL) == 0);
 
@@ -2470,16 +2471,16 @@ static void test_ac5_struct_residuals_d(void)
 
     v->auth_refreshed_stream = 1;
     v->sel.current = SIZE_MAX;
-    EXPECT(s.ops->failover(s.state, &ev401, NULL, NULL) == 1);
+    EXPECT(s.ops->failover(s.state, &ev401, NULL, NULL) == 0);
     v->auth_refreshed_stream = 1;
     v->sel.current = v->pool.count + 3;
-    EXPECT(s.ops->failover(s.state, &ev401, NULL, NULL) == 1);
+    EXPECT(s.ops->failover(s.state, &ev401, NULL, NULL) == 0);
 
     /* from stays SIZE_MAX after sync_current_account -> L479 first_usable arm. */
     v->auth_refreshed_stream = 1;
     v->sel.current = SIZE_MAX;
     replace_str(&v->auth.account_id, "W_unmatched_404");
-    EXPECT(s.ops->failover(s.state, &ev401, NULL, NULL) == 1);
+    EXPECT(s.ops->failover(s.state, &ev401, NULL, NULL) == 0);
 
     /* Quota L494-495 with sel.current == SIZE_MAX (then L497 false), plus pool.count+3 arm. */
     v->sel.current = SIZE_MAX;
@@ -2596,10 +2597,8 @@ static void test_ac5_struct_residuals_d(void)
         }
         retried = 0;
         int rr = s.ops->recover(s.state, &retried, NULL, NULL);
-        if (round == 0)
-            EXPECT(rr == 1);
-        else
-            EXPECT(rr == 0);
+        /* AC3: cross-email adoption on shared account_id is REJECTED. */
+        EXPECT(rr == 0);
         close_codex_source(&s);
     }
 

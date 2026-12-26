@@ -427,6 +427,7 @@ json_t *codex_accounts_entry_upsert(json_t *entry, const json_t *account)
             json_array_remove(array, i - 1);
     }
     json_t *existing = NULL;
+    int via_bare_match = 0;
     for (size_t i = 0; i < json_array_size(array); i++) {
         json_t *candidate = json_array_get(array, i);
         char *key = codex_accounts_object_pool_key(candidate);
@@ -456,6 +457,7 @@ json_t *codex_accounts_entry_upsert(json_t *entry, const json_t *account)
         }
         if (bare_count == 1) {
             existing = bare_match;
+            via_bare_match = 1;
         } else if (bare_count > 1) {
             /* Multi-user workspace: two users share account_id but lack an email key on this
              * upsert — never overwrite an arbitrary user's tokens or active_account_id. */
@@ -501,13 +503,29 @@ json_t *codex_accounts_entry_upsert(json_t *entry, const json_t *account)
 
 json_t *codex_accounts_entry_remove(json_t *entry, const char *account_id)
 {
+    return codex_accounts_entry_remove_checked(entry, account_id, NULL, NULL);
+}
+
+json_t *codex_accounts_entry_remove_checked(json_t *entry, const char *account_id, int *removed_out,
+                                            int *last_out)
+{
+    if (removed_out)
+        *removed_out = 0;
+    if (last_out)
+        *last_out = 0;
     if (!entry || !account_id)
         return entry ? json_incref(entry) : NULL;
 
     json_t *array = json_object_get(entry, "accounts");
     if (!json_is_array(array)) {
         json_t *found = codex_accounts_entry_find(entry, account_id);
-        return found ? NULL : json_incref(entry);
+        if (!found)
+            return json_incref(entry);
+        if (removed_out)
+            *removed_out = 1;
+        if (last_out)
+            *last_out = 1;
+        return NULL;
     }
 
     size_t match_index = SIZE_MAX;
@@ -536,9 +554,13 @@ json_t *codex_accounts_entry_remove(json_t *entry, const char *account_id)
     json_t *result = json_deep_copy(entry);
     if (!result)
         return NULL;
+    if (removed_out)
+        *removed_out = 1;
     json_t *result_array = json_object_get(result, "accounts");
     json_array_remove(result_array, match_index);
     if (json_array_size(result_array) == 0) {
+        if (last_out)
+            *last_out = 1;
         json_decref(result);
         return NULL;
     }

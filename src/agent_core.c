@@ -560,7 +560,11 @@ int agent_session_prepare_resumed(struct agent_session *session, struct provider
     memset(out, 0, sizeof(*out));
     /* A recorded account is a preferred start, not a hard pin: failover may move serving later,
      * but a temporarily unreachable saved credential fails closed before touching the log. */
-    if (recorded->account && *recorded->account) {
+    if (same_route && recorded->account && *recorded->account) {
+        /* A hard pin left over from the conversation being replaced must not override or block
+         * the resumed session's preferred binding. */
+        if (provider_is_hard_pinned(provider))
+            provider_pin_account(provider, NULL);
         enum provider_preferred_result pref =
             provider_set_preferred_account(provider, recorded->account);
         if (pref == PROVIDER_PREFERRED_UNAVAILABLE)
