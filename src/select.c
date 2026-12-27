@@ -866,8 +866,16 @@ static void switch_provider(struct agent_state *state, const char *name)
 
     /* Construction may have reconciled a discovered model into the override tier; copy it before
      * config writes invalidate it. */
+    int first_attach = state->provider == NULL;
     const char *resolved_model = config_str("model");
     char *model = (resolved_model && *resolved_model) ? xstrdup(resolved_model) : NULL;
+    if (!model && first_attach) {
+        /* construct_candidate masks env/file model with a run-tier default sentinel; on initial
+         * attach from no provider, fall back to the below-run model resolution startup uses. */
+        const char *below_run = config_str_below_run("model");
+        if (below_run && *below_run)
+            model = xstrdup(below_run);
+    }
     commit_selection(state, candidate, def->id, model ? model : CONFIG_VALUE_DEFAULT,
                      CONFIG_VALUE_DEFAULT, candidate->model_discovered, APPLY_SWITCH_LINE);
     free(model);

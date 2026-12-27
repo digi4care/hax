@@ -615,6 +615,20 @@ int main(void)
     unsetenv("HAX_OPENAI_API_KEY");
     unsetenv("HAX_OPENAI_BASE_URL");
 
+    /* T-KP-01 config field */
+    {
+        size_t n_fields = 0;
+        const struct provider_field *fields = provider_fields(&n_fields);
+        int found = 0;
+        for (size_t f = 0; f < n_fields; f++) {
+            if (strcmp(fields[f].leaf, "api_key_pool_env") == 0) {
+                found = 1;
+                EXPECT(fields[f].classes & PROVIDER_FIELD_KEYED);
+                EXPECT(fields[f].classes & PROVIDER_FIELD_UNPINNED);
+            }
+        }
+        EXPECT(found);
+    }
     expect_registry_projects_provider_fields();
     test_cache_ttl_resolution();
     test_overflow_phrases();

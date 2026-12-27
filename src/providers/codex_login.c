@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "providers/codex_login.h"
 
+#include <ctype.h>
 #include <jansson.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +15,7 @@
 #include "diag.h"
 #include "trace.h"
 #include "xalloc.h"
+#include "providers/codex_accounts.h"
 #include "providers/codex_auth.h"
 #include "system/browser.h"
 #include "system/clock.h"
@@ -229,14 +231,45 @@ int codex_login_apply_refresh(json_t *entry, const char *body)
         return -1;
     }
 
-    static const char *const FIELDS[] = {"access_token", "refresh_token", "id_token"};
-    for (size_t i = 0; i < sizeof(FIELDS) / sizeof(FIELDS[0]); i++) {
-        const char *value = json_string_value(json_object_get(root, FIELDS[i]));
+    const char *tokens[] = {"access_token", "refresh_token"};
+    for (size_t i = 0; i < sizeof(tokens) / sizeof(tokens[0]); i++) {
+        const char *value = json_string_value(json_object_get(root, tokens[i]));
         if (value && *value)
-            json_object_set_new(entry, FIELDS[i], json_string(value));
+            json_object_set_new(entry, tokens[i], json_string(value));
+    }
+
+    /* Pool identity is keyed by the id_token email: a refresh response carrying an id_token
+     * without an email (or a different email) must never re-key the entry or orphan
+     * active_account_id. Absent/omitted id_token likewise keeps the stored one. */
+    const char *id_token = json_string_value(json_object_get(root, "id_token"));
+    if (id_token && *id_token) {
+        char *new_email = codex_jwt_email(id_token);
+        const char *old_id_token = json_string_value(json_object_get(entry, "id_token"));
+        char *old_email = old_id_token ? codex_jwt_email(old_id_token) : NULL;
+        int same_identity = new_email && old_email && strcmp(new_email, old_email) == 0;
+        int both_anonymous = !new_email && !old_email;
+        free(new_email);
+        free(old_email);
+        if (same_identity || both_anonymous)
+            json_object_set_new(entry, "id_token", json_string(id_token));
     }
     json_decref(root);
     return 0;
+}
+
+/* Locate the exact account array slot of `account` in `next`, a deep copy of `entry`, so
+ * mutations never hit a sibling that merely shares a bare account_id. */
+static json_t *copied_account_slot(json_t *entry, json_t *next, json_t *account)
+{
+    json_t *array = entry ? json_object_get(entry, "accounts") : NULL;
+    if (!json_is_array(array))
+        return next;
+    json_t *next_array = json_object_get(next, "accounts");
+    for (size_t i = 0; i < json_array_size(array); i++) {
+        if (json_array_get(array, i) == account)
+            return json_array_get(next_array, i);
+    }
+    return NULL;
 }
 
 /* ---------- refresh lifecycle ---------- */
@@ -266,11 +299,23 @@ static char *dump_compact(json_t *root)
     return body;
 }
 
+static char *pool_key_of_account_object(const json_t *account)
+{
+    const char *account_id = json_string_value(json_object_get(account, "account_id"));
+    if (!account_id || !*account_id)
+        return NULL;
+    char *email = codex_jwt_email(json_string_value(json_object_get(account, "id_token")));
+    char *key = codex_account_pool_key(email, account_id);
+    free(email);
+    return key;
+}
+
 struct refresh_tx {
     /* the credential the caller holds */
     const char *current_access_token;
     const char *current_refresh_token;
-    const char *current_account_id;
+    const char *current_pool_key;
+    const char *current_email;
     int force;
     http_tick_cb tick;
     void *tick_user;
@@ -278,6 +323,8 @@ struct refresh_tx {
     int refreshed;   /* out: a token POST was attempted */
     int ran;         /* out: the transaction reached its decision (the lock was acquired) */
     int transient;   /* out: the failure was retryable rather than a rejected login */
+    int rejected;    /* out: the grant was definitively rejected (entry kept, needs_relogin) */
+    char *spent_refresh_token; /* out: heap copy of the store refresh grant actually submitted */
 };
 
 int codex_login_refresh_rejected(long http_status, const char *body)
@@ -317,9 +364,9 @@ static int rotation_tick(void *user)
 /* The whole rotation runs under the store lock, so a sibling process that also needs a refresh
  * blocks here, then adopts the rotated entry instead of spending the same refresh token twice.
  * Only store writers wait on the lock; plain reads never do. A missing entry is a concurrent
- * /logout and must not be resurrected. An entry *behind* the caller's credential is the residue
- * of an earlier failed persist (only refresh leaves memory ahead of disk), so the refresh
- * proceeds from the freshest refresh token of the lineage and overwrites forward. */
+ * /logout and must not be resurrected. The locked store entry's refresh_token is the lineage
+ * authority: an in-memory token superseded on disk (or an external rotation) must never be spent
+ * ahead of the store's current refresh_token. */
 static enum cred_store_verdict refresh_transaction(json_t *entry, json_t **replacement, void *user)
 {
     struct refresh_tx *tx = user;
@@ -329,12 +376,26 @@ static enum cred_store_verdict refresh_transaction(json_t *entry, json_t **repla
 
     /* Never adopt or refresh across an account boundary: a /login into a different account must
      * not silently take over this session, nor have this lineage's tokens merged into its entry. */
-    const char *entry_account = json_string_value(json_object_get(entry, "account_id"));
-    if (!entry_account || strcmp(entry_account, tx->current_account_id) != 0)
+    json_t *account = codex_accounts_entry_find(entry, tx->current_pool_key);
+    if (!account)
         return CRED_STORE_KEEP;
 
-    const char *entry_access = json_string_value(json_object_get(entry, "access_token"));
-    const char *entry_refresh = json_string_value(json_object_get(entry, "refresh_token"));
+    /* A bare or legacy pool_key can resolve via codex_accounts_entry_find's first-match
+     * account_id fallback onto another workspace sibling: never adopt or spend tokens of a
+     * row whose known email conflicts with the caller's identity. */
+    if (tx->current_email && *tx->current_email) {
+        const char *row_id_token = json_string_value(json_object_get(account, "id_token"));
+        char *row_email = row_id_token ? codex_jwt_email(row_id_token) : NULL;
+        if (!row_email)
+            row_email = xstrdup(json_string_value(json_object_get(account, "email")));
+        int email_conflict = row_email && *row_email && strcmp(row_email, tx->current_email) != 0;
+        free(row_email);
+        if (email_conflict)
+            return CRED_STORE_KEEP;
+    }
+
+    const char *entry_access = json_string_value(json_object_get(account, "access_token"));
+    const char *entry_refresh = json_string_value(json_object_get(account, "refresh_token"));
     if (!entry_access || !*entry_access || !entry_refresh || !*entry_refresh)
         return CRED_STORE_KEEP;
 
@@ -348,8 +409,10 @@ static enum cred_store_verdict refresh_transaction(json_t *entry, json_t **repla
         return CRED_STORE_KEEP;
     }
 
-    const char *refresh_token =
-        entry_differs && !entry_as_fresh ? tx->current_refresh_token : entry_refresh;
+    /* Always spend the locked store row's refresh grant, never a possibly stale in-memory one. */
+    (void)entry_as_fresh;
+    const char *refresh_token = entry_refresh;
+    tx->spent_refresh_token = xstrdup(refresh_token);
     trace_register_secret(refresh_token);
     char *request_body =
         dump_compact(json_pack("{s:s, s:s, s:s}", "client_id", CODEX_OAUTH_CLIENT_ID, "grant_type",
@@ -365,27 +428,82 @@ static enum cred_store_verdict refresh_transaction(json_t *entry, json_t **repla
     if (result != 0 || status < 200 || status >= 300 || !response) {
         int rejected = result == 0 && codex_login_refresh_rejected(status, response);
         tx->transient = !rejected;
+        tx->rejected = rejected;
         free(response);
-        /* A definitively rejected entry is removed so later loads reach valid fallback
-         * credentials (the codex CLI's) instead of resending a dead token — but only when the
-         * rejected token is still the entry's own. */
-        if (rejected && strcmp(refresh_token, entry_refresh) == 0)
-            return CRED_STORE_REMOVE;
+        /* A definitively rejected grant is never evicted: mark only this pool entry as
+         * needing re-login (siblings byte-identical, count and pin unchanged) so later loads
+         * and rotation skip it until an explicit re-login. */
+        if (rejected) {
+            if (json_is_true(json_object_get(account, "needs_relogin")))
+                return CRED_STORE_KEEP;
+            json_t *next = json_deep_copy(entry);
+            json_t *next_account = next ? copied_account_slot(entry, next, account) : NULL;
+            if (!next_account) {
+                json_decref(next);
+                return CRED_STORE_KEEP;
+            }
+            json_object_set_new(next_account, "needs_relogin", json_true());
+            *replacement = next;
+            return CRED_STORE_WRITE;
+        }
         return CRED_STORE_KEEP;
     }
 
-    json_incref(entry);
-    if (codex_login_apply_refresh(entry, response) != 0) {
+    /* entry is borrowed from root: mutate and return an owned deep copy so a failed save or
+     * store-side reference count never disturbs or frees the caller's loaded tree. */
+    json_t *next = json_deep_copy(entry);
+    json_t *next_account = next ? copied_account_slot(entry, next, account) : NULL;
+    if (!next_account || codex_login_apply_refresh(next_account, response) != 0) {
         /* A 2xx that does not parse as a token response is gateway interference, not a verdict
          * on the grant. */
         tx->transient = 1;
-        json_decref(entry);
+        json_decref(next);
         free(response);
         return CRED_STORE_KEEP;
     }
+    json_object_del(next_account, "needs_relogin");
     free(response);
-    tx->adopted = json_incref(entry);
-    *replacement = entry;
+    tx->adopted = json_deep_copy(next);
+    *replacement = next;
+    return CRED_STORE_WRITE;
+}
+
+struct repersist_ctx {
+    const char *pool_key;
+    const char *spent_refresh_token;
+    json_t *bundle;
+};
+
+/* Retry persisting a rotated bundle only while the store still holds the exact spent
+ * refresh grant we rotated from; never clobber a newer sibling rotation. */
+static enum cred_store_verdict repersist_transaction(json_t *entry, json_t **replacement,
+                                                     void *user)
+{
+    struct repersist_ctx *ctx = user;
+    if (!entry || !ctx->pool_key || !ctx->spent_refresh_token || !ctx->bundle)
+        return CRED_STORE_KEEP;
+    json_t *account = codex_accounts_entry_find(entry, ctx->pool_key);
+    const char *cur_refresh =
+        account ? json_string_value(json_object_get(account, "refresh_token")) : NULL;
+    if (!cur_refresh || strcmp(cur_refresh, ctx->spent_refresh_token) != 0)
+        return CRED_STORE_KEEP;
+    json_t *src_account = codex_accounts_entry_find(ctx->bundle, ctx->pool_key);
+    if (!src_account)
+        return CRED_STORE_KEEP;
+    json_t *next = json_deep_copy(entry);
+    json_t *dst = next ? copied_account_slot(entry, next, account) : NULL;
+    if (!dst) {
+        json_decref(next);
+        return CRED_STORE_KEEP;
+    }
+    const char *keys[] = {"access_token", "refresh_token", "id_token"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        json_t *val = json_object_get(src_account, keys[i]);
+        if (val)
+            json_object_set(dst, keys[i], val);
+    }
+    json_object_del(dst, "needs_relogin");
+    *replacement = next;
     return CRED_STORE_WRITE;
 }
 
@@ -398,31 +516,56 @@ enum codex_refresh_result codex_login_ensure_fresh(struct codex_auth *auth, int 
     if (!force && !codex_login_token_expiring(auth->access_token, CODEX_TOKEN_REFRESH_MARGIN_S))
         return CODEX_REFRESH_FRESH;
 
+    char *pool_key = codex_account_pool_key(auth->email, auth->account_id);
     struct refresh_tx tx = {
         .current_access_token = auth->access_token,
         .current_refresh_token = auth->refresh_token,
-        .current_account_id = auth->account_id,
+        .current_pool_key = pool_key,
+        .current_email = auth->email,
         .force = force,
         .tick = tick,
         .tick_user = tick_user,
     };
     int stored = cred_store_update("codex", refresh_transaction, &tx);
+    if (tx.rejected) {
+        if (tx.adopted)
+            json_decref(tx.adopted);
+        free(tx.spent_refresh_token);
+        free(pool_key);
+        return CODEX_REFRESH_REJECTED;
+    }
     if (!tx.adopted) {
         /* An unacquired lock is an environment hiccup, not a verdict on the login. */
+        free(tx.spent_refresh_token);
+        free(pool_key);
         return tx.transient || !tx.ran ? CODEX_REFRESH_TRANSIENT : CODEX_REFRESH_DEAD;
     }
 
     /* Losing this write leaves the store a rotation behind; the in-memory adoption below carries
      * this session, and the next rotation's stale-behind overwrite retries the persist. */
     if (tx.refreshed && stored != 1) {
-        char *path = cred_store_file_path();
-        hax_warn("cannot persist refreshed codex login to %s", path ? path : "the state directory");
-        free(path);
+        struct repersist_ctx rctx = {
+            .pool_key = tx.current_pool_key,
+            .spent_refresh_token = tx.spent_refresh_token,
+            .bundle = tx.adopted,
+        };
+        int repersisted = cred_store_update("codex", repersist_transaction, &rctx);
+        if (repersisted != 1) {
+            char *path = cred_store_file_path();
+            hax_warn("cannot persist refreshed codex login to %s",
+                     path ? path : "the state directory");
+            free(path);
+        }
     }
 
+    free(tx.spent_refresh_token);
     struct codex_auth refreshed;
-    enum codex_auth_status adopted_status = codex_auth_from_store_entry(tx.adopted, &refreshed);
+    json_t *adopted_account =
+        tx.current_pool_key ? codex_accounts_entry_find(tx.adopted, tx.current_pool_key) : NULL;
+    enum codex_auth_status adopted_status =
+        codex_auth_from_store_entry(adopted_account ? adopted_account : tx.adopted, &refreshed);
     json_decref(tx.adopted);
+    free(pool_key);
     if (adopted_status != CODEX_AUTH_OK)
         return CODEX_REFRESH_DEAD;
     trace_register_secret(refreshed.refresh_token);
@@ -643,23 +786,35 @@ static int revoke_refresh_token(const char *refresh_token, const char *busy_labe
     return result == 0 && status >= 200 && status < 300 ? 0 : -1;
 }
 
+int codex_login_revoke_refresh_token(const char *refresh_token, const char *busy_label)
+{
+    return revoke_refresh_token(refresh_token, busy_label);
+}
+
 struct login_install_ctx {
     json_t *replacement;
     char *superseded; /* out: owned refresh token the install displaced, or NULL */
 };
 
-/* Capturing the displaced token in the same transaction that installs the replacement keeps the
- * revocation aimed at exactly what was overwritten, even against a concurrent rotation. */
+/* Installing into the account pool keeps the other accounts' credentials; the new login becomes
+ * the active account. Capturing the displaced token in the same transaction keeps the revocation
+ * aimed at exactly what was overwritten — and only within the same account: another account's
+ * lineage is never revoked by this login. */
 static enum cred_store_verdict install_login_entry(json_t *entry, json_t **replacement, void *user)
 {
     struct login_install_ctx *ctx = user;
+    char *previous_key = pool_key_of_account_object(ctx->replacement);
+    json_t *previous_account =
+        entry && previous_key ? codex_accounts_entry_find(entry, previous_key) : NULL;
+    free(previous_key);
     const char *previous =
-        entry ? json_string_value(json_object_get(entry, "refresh_token")) : NULL;
+        previous_account ? json_string_value(json_object_get(previous_account, "refresh_token"))
+                         : NULL;
     const char *incoming = json_string_value(json_object_get(ctx->replacement, "refresh_token"));
     if (previous && *previous && (!incoming || strcmp(previous, incoming) != 0))
         ctx->superseded = xstrdup(previous);
-    *replacement = json_incref(ctx->replacement);
-    return CRED_STORE_WRITE;
+    *replacement = codex_accounts_entry_upsert(entry, ctx->replacement);
+    return *replacement ? CRED_STORE_WRITE : CRED_STORE_KEEP;
 }
 
 /* Store `entry` (borrowed) as the codex login and report the outcome. Returns 0 on success, -1
@@ -827,27 +982,161 @@ int codex_login_run(void)
     return selected == 0 ? login_with_browser_flow() : login_with_device_flow();
 }
 
+static const char *CODEX_LOGOUT_ALL_MSG = "--all is not supported by /logout; use /accounts remove "
+                                          "<account> to remove a specific account";
+
+int codex_logout_parse_args(const char *argument, char **provider_out, char **error_out)
+{
+    if (provider_out)
+        *provider_out = NULL;
+    if (error_out)
+        *error_out = NULL;
+    if (!argument || !*argument)
+        return 0;
+
+    char *copy = xstrdup(argument);
+    char *provider = NULL;
+    int rc = 0;
+
+    /* First pass: any --all token anywhere wins with the dedicated rejection. */
+    for (char *p = copy; *p;) {
+        while (*p && isspace((unsigned char)*p))
+            p++;
+        char *start = p;
+        while (*p && !isspace((unsigned char)*p))
+            p++;
+        char saved = *p;
+        *p = '\0';
+        if (start != p && strcmp(start, "--all") == 0) {
+            if (error_out)
+                *error_out = xstrdup(CODEX_LOGOUT_ALL_MSG);
+            rc = -1;
+            *p = saved;
+            break;
+        }
+        *p = saved;
+    }
+
+    if (rc == 0) {
+        for (char *p = copy; *p;) {
+            while (*p && isspace((unsigned char)*p))
+                p++;
+            if (!*p)
+                break;
+            char *start = p;
+            while (*p && !isspace((unsigned char)*p))
+                p++;
+            char saved = *p;
+            *p = '\0';
+            if (start[0] == '-') {
+                if (error_out)
+                    *error_out = xasprintf("unknown /logout flag '%s'", start);
+                rc = -1;
+            } else if (!provider) {
+                provider = xstrdup(start);
+            } else {
+                if (error_out)
+                    *error_out = xasprintf("unexpected /logout argument '%s'", start);
+                rc = -1;
+            }
+            *p = saved;
+            if (rc != 0)
+                break;
+        }
+    }
+
+    free(copy);
+    if (rc != 0) {
+        free(provider);
+        return -1;
+    }
+    if (provider_out)
+        *provider_out = provider;
+    else
+        free(provider);
+    return 0;
+}
+
+struct logout_ctx {
+    int removed;
+    char *refresh_token;
+};
+
+static enum cred_store_verdict logout_transaction(json_t *entry, json_t **replacement, void *user)
+{
+    struct logout_ctx *logout = user;
+    if (!entry)
+        return CRED_STORE_KEEP;
+
+    const char *active = json_string_value(json_object_get(entry, "active_account_id"));
+    if (!active || !*active)
+        active = json_string_value(json_object_get(entry, "account_id"));
+    if (!active || !*active) {
+        json_t *array = json_object_get(entry, "accounts");
+        if (json_is_array(array) && json_array_size(array) > 0) {
+            json_t *row0 = json_array_get(array, 0);
+            active = json_string_value(json_object_get(row0, "account_id"));
+        }
+    }
+    if (!active || !*active) {
+        json_t *array = json_object_get(entry, "accounts");
+        if (json_is_array(array) && json_array_size(array) == 0) {
+            logout->removed = 1;
+            return CRED_STORE_REMOVE;
+        }
+        return CRED_STORE_KEEP;
+    }
+
+    json_t *removed_account = codex_accounts_entry_find(entry, active);
+    if (!removed_account)
+        return CRED_STORE_KEEP;
+
+    /* Remove only the active account; a sibling account takes over as active. Distinguish
+     * OOM (removed stays 0) from removing the final account (last set) so OOM never deletes
+     * the whole store entry. */
+    int removed = 0, last = 0;
+    json_t *next = codex_accounts_entry_remove_checked(entry, active, &removed, &last);
+    if (!removed) {
+        json_decref(next);
+        return CRED_STORE_KEEP;
+    }
+
+    const char *token = json_string_value(json_object_get(removed_account, "refresh_token"));
+    if (token && *token)
+        logout->refresh_token = xstrdup(token);
+    logout->removed = 1;
+    if (last) {
+        json_decref(next);
+        return CRED_STORE_REMOVE;
+    }
+    if (!next)
+        return CRED_STORE_KEEP;
+    *replacement = next;
+    return CRED_STORE_WRITE;
+}
+
 int codex_logout_run(void)
 {
-    /* Fetch-and-delete is one transaction so the revocation targets exactly the removed token; a
-     * separate read could revoke a token that a concurrent refresh had already rotated away. */
-    json_t *entry = NULL;
-    int taken = cred_store_take("codex", &entry);
-    if (taken < 0) {
+    /* Fetch-modify-write is one transaction so the revocation targets exactly the removed token;
+     * a separate read could revoke a token that a concurrent refresh had already rotated away. */
+    struct logout_ctx ctx = {0};
+    int updated = cred_store_update("codex", logout_transaction, &ctx);
+    if (updated < 0) {
         char *path = cred_store_file_path();
         ui_error("cannot update %s", path ? path : "the hax state directory");
         free(path);
+        free(ctx.refresh_token);
         return -1;
     }
-    if (taken == 0)
+    if (!ctx.removed) {
+        free(ctx.refresh_token);
         return 0;
+    }
 
     /* Local removal always succeeds — logging out must work offline — so a failed revocation is
      * reported rather than blocking it. */
-    const char *refresh_token = json_string_value(json_object_get(entry, "refresh_token"));
-    if (refresh_token && *refresh_token &&
-        revoke_refresh_token(refresh_token, "revoking token...") != 0)
+    if (ctx.refresh_token && revoke_refresh_token(ctx.refresh_token, "revoking token...") != 0)
         ui_note("could not revoke the token server-side — it expires on its own");
-    json_decref(entry);
+    free(ctx.refresh_token);
     return 1;
 }

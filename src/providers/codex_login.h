@@ -17,20 +17,34 @@
  * printed), 1 on user cancellation, -1 on failure (reported). */
 int codex_login_run(void);
 
-/* Remove the stored login, revoking the refresh token best-effort. Returns 1 when a login was
- * removed, 0 when none was stored, -1 on failure (reported). */
+/* Parse `/logout` arguments. Returns 0 with optional owned `*provider_out` (NULL when absent).
+ * Returns -1 with owned `*error_out` and no side effects on `--all` (any position), unknown
+ * flags, or extra positional arguments. */
+int codex_logout_parse_args(const char *argument, char **provider_out, char **error_out);
+
+/* Remove only the active stored credential, revoking its refresh token best-effort; a remaining
+ * pool account becomes active, and the entry is deleted only when its last credential leaves.
+ * Returns 1 when a login was removed, 0 when none was stored, -1 on failure (reported). */
 int codex_logout_run(void);
+
+/* Revoke a refresh token server-side, best-effort, after its credential was already removed
+ * locally (/logout, /accounts remove): local removal must work offline, so a failed revocation
+ * is reported, not fatal. `busy_label` feeds the progress spinner. Returns 0 when the endpoint
+ * acknowledged the revocation. */
+int codex_login_revoke_refresh_token(const char *refresh_token, const char *busy_label);
 
 enum codex_refresh_result {
     CODEX_REFRESH_FRESH,     /* `auth` is usable, possibly updated in place */
     CODEX_REFRESH_TRANSIENT, /* refresh did not complete; credentials retained for a later try */
-    CODEX_REFRESH_DEAD,      /* removed, replaced by another account, or rejected; /login again */
+    CODEX_REFRESH_DEAD,      /* removed or replaced by another account; /login again */
+    CODEX_REFRESH_REJECTED, /* store entry retained and marked needs_relogin; pool still holds it */
 };
 
 /* Keep a hax-owned credential usable: refresh when the access token nears expiry, or
  * unconditionally with `force` after a 401, coordinating token rotation with concurrent hax
  * processes through the store. Borrowed credentials never refresh: FRESH without `force`, DEAD
- * with it. */
+ * with it. A terminal grant rejection persists `needs_relogin` on that pool entry only and
+ * returns CODEX_REFRESH_REJECTED without removing the account. */
 enum codex_refresh_result codex_login_ensure_fresh(struct codex_auth *auth, int force,
                                                    http_tick_cb tick, void *tick_user);
 
@@ -82,8 +96,10 @@ char *codex_login_build_authorize_url(const char *code_challenge, const char *st
 json_t *codex_login_entry_from_exchange(const char *body);
 
 /* Merge a refresh response into a store entry. Refresh responses may omit trailing fields;
- * present fields replace stored ones and account_id is preserved. Returns 0 when a new access
- * token was merged, -1 otherwise with the entry unchanged. */
+ * present access_token/refresh_token replace stored ones and account_id is preserved. id_token
+ * is replaced only when its email matches the stored id_token email (or neither has an email),
+ * so an email-less refresh token response never re-keys a pooled account. Returns 0 when a new
+ * access token was merged, -1 otherwise with the entry unchanged. */
 int codex_login_apply_refresh(json_t *entry, const char *body);
 
 /* Whether `candidate` is at least as fresh as `current`, ordered by JWT `exp`; an unreadable
@@ -96,7 +112,7 @@ int codex_login_token_as_fresh(const char *candidate, const char *current);
 int codex_login_token_expiring(const char *access_token, long margin_s);
 
 /* Whether a refresh response is an explicit terminal OAuth rejection of the grant. Only such
- * proof justifies treating a login as dead and removing it: proxies and gateways fabricate 4xx
+ * proof justifies marking the entry as needing re-login: proxies and gateways fabricate 4xx
  * statuses that say nothing about the token itself. */
 int codex_login_refresh_rejected(long http_status, const char *body);
 

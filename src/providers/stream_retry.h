@@ -37,9 +37,26 @@ struct stream_retry {
      * immediately without consuming a retry. The hook must bound its own recoveries or the
      * loop never terminates. */
     int (*recover)(void *ctx, long http_status, http_tick_cb tick, void *tick_user);
+    /* Optional. Switch to another account on credential-scoped quota exhaustion (`evidence`
+     * carries HTTP status, mid-stream flag, rate-limit marker and error body). Called after a
+     * failed attempt and before the normal retry decision; runs after `recover`, which only
+     * renews credentials on 401/403. Return non-zero when the account was switched and the
+     * request should be resent immediately with rebuilt headers; failover switches do not
+     * consume ordinary transport retries, and the source must not revisit a pool credential
+     * already exhausted in this pass. */
+    int (*failover)(void *ctx, const struct http_quota_evidence *evidence, http_tick_cb tick,
+                    void *tick_user);
+    /* Failover pass budget hint (typically pool credential count). The per-request failover
+     * ceiling is max(64, max_failovers); 0 keeps the non-pool default ceiling of 64 so a
+     * non-pool or misbehaving source still cannot loop without bound. */
+    unsigned max_failovers;
     /* Optional. Return an allocated terminal-error message, or NULL to fall back to
      * format_api_error. */
     char *(*error_message)(void *ctx, long http_status, const char *error_body);
+    /* Optional custom response header name captured into evidence.rate_limit_marker for
+     * credential-pool quota classification; NULL or x-codex-rate-limit-reached-type uses the
+     * default marker header. */
+    const char *quota_marker_header;
 };
 
 /* Returns the last attempt's http_sse_post result. Emits nothing after cancellation. */

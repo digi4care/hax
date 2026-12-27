@@ -100,6 +100,12 @@ static const struct config_setting REGISTRY[] = {
                     "and one-shot aborts; 0 is unlimited",
      .kind = CONFIG_KIND_INT, .editable = 1},
 
+    /* accounts */
+    {.key = "accounts.strategy", .env_var = "HAX_ACCOUNTS_STRATEGY", .default_value = "failover",
+     .description = "How to select accounts on a pool: failover switches on credential quota "
+                    "exhaustion, round-robin rotates per user turn",
+     .choices = "failover|round-robin", .keep_empty = 1, .editable = 1},
+
     /* model catalog */
     {.key = "catalog.url", .env_var = "HAX_CATALOG_URL",
      .default_value = "https://models.dev/api.json", .keep_empty = 1,
@@ -352,6 +358,73 @@ static const char *scalar_as_string(const json_t *value)
     return entry->text;
 }
 
+int config_accounts_strategy_valid(const char *value)
+{
+    return value && (strcmp(value, "failover") == 0 || strcmp(value, "round-robin") == 0);
+}
+
+static int strategy_node_valid(const json_t *node)
+{
+    return !node ||
+           (json_is_string(node) && config_accounts_strategy_valid(json_string_value(node)));
+}
+
+static json_t *object_get_dotted(json_t *root, const char *key);
+
+/* Reject a tier naming an invalid accounts.strategy (global or providers.<id>) rather than
+ * silently falling back to failover or the global default. Returns 0 when valid, -1 otherwise. */
+static int strategy_failure(const char *key, const json_t *node)
+{
+    char *rendered = json_is_string(node) ? xstrdup(json_string_value(node))
+                                          : json_dumps(node, JSON_ENCODE_ANY | JSON_COMPACT);
+    if (!rendered)
+        rendered = xstrdup("");
+    hax_warn("config: invalid accounts strategy value '%s' for key %s (expected failover "
+             "or round-robin)",
+             rendered, key);
+    free(rendered);
+    return -1;
+}
+
+static int tier_accounts_strategy_valid(const json_t *root)
+{
+    json_t *node = object_get_dotted((json_t *)root, "accounts.strategy");
+    if (node && !strategy_node_valid(node))
+        return strategy_failure("accounts.strategy", node);
+
+    json_t *providers = json_object_get(root, "providers");
+    if (json_is_object(providers)) {
+        const char *pid;
+        json_t *block;
+        json_object_foreach(providers, pid, block)
+        {
+            if (!json_is_object(block))
+                continue;
+            node = object_get_dotted(block, "accounts.strategy");
+            if (node && !strategy_node_valid(node)) {
+                char *key = xasprintf("providers.%s.accounts.strategy", pid);
+                strategy_failure(key, node);
+                free(key);
+                return -1;
+            }
+        }
+    }
+
+    const char *name;
+    json_t *member;
+    json_object_foreach((json_t *)root, name, member)
+    {
+        size_t len = strlen(name);
+        if (strncmp(name, "providers.", 10) == 0 && len > 28 &&
+            strcmp(name + len - 18, ".accounts.strategy") == 0) {
+            node = object_get_dotted((json_t *)root, name);
+            if (node && !strategy_node_valid(node))
+                return strategy_failure(name, node);
+        }
+    }
+    return 0;
+}
+
 static int load_tier(json_t **tier, const char *text)
 {
     scalar_cache_clear();
@@ -365,6 +438,10 @@ static int load_tier(json_t **tier, const char *text)
 
     json_t *root = json_loads(text, 0, NULL);
     if (!json_is_object(root)) {
+        json_decref(root);
+        return -1;
+    }
+    if (tier_accounts_strategy_valid(root) != 0) {
         json_decref(root);
         return -1;
     }
@@ -941,6 +1018,8 @@ int config_value_valid(const struct config_setting *setting, const char *value)
 {
     if (!setting || !value)
         return 0;
+    if (setting->key && strcmp(setting->key, "accounts.strategy") == 0)
+        return config_accounts_strategy_valid(value);
     if (setting->choices && choice_value_valid(setting, value))
         return 1;
     if (setting->choices && setting->kind == CONFIG_KIND_STRING)

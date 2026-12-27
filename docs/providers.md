@@ -45,7 +45,79 @@ flow: **browser** opens `auth.openai.com` in this machine's browser and finishes
 `localhost` redirect (some organizations only permit this flow), while **device code** shows a code
 to approve in a browser on any device, so it also works over ssh. Either way hax stores the tokens
 in `~/.local/state/hax/auth.json` and refreshes them automatically; the codex CLI is not needed.
-`/logout` removes the login.
+
+### Multiple ChatGPT accounts
+
+hax keeps all of your hax-managed ChatGPT logins in one Codex account pool inside
+`~/.local/state/hax/auth.json`. `/login` (or `/login codex`) and `/accounts add` run the same login
+flow and add the signed-in account to that pool; the codex CLI is not needed. Accounts merge by
+the pair `(email, account_id)` — encoded in a canonical pool key that includes both — so signing
+in again as the same user in the same ChatGPT workspace refreshes that row's tokens in place
+instead of adding a duplicate, and marks it as the pool's store default (`active_account_id`).
+The same email in two different workspaces, or two different emails sharing one workspace, are
+distinct accounts and get separate rows.
+
+Use `/accounts list` to see every stored account and `/accounts pin <account>` or
+`/accounts unpin` to pin or unpin one for the current process. `/logout` (or `/logout codex`)
+revokes and removes only the `active` default account and promotes a remaining account; pass
+`/accounts remove <account>` to remove one specific account. Removing the last account deletes
+the Codex entry from `auth.json`. Both removal commands ask the server to revoke the removed
+refresh token best-effort, and local removal still succeeds offline. All subcommands and marker
+meanings are listed under Account pools in [usage.md](./usage.md#account-pools).
+
+Refresh failures never delete a stored account:
+
+- When a token refresh is permanently rejected (the login expired, or the refresh token was
+  revoked, invalidated, or reused), hax keeps that account in `auth.json` and leaves its
+  siblings and the store's `active_account_id` untouched. Only that row gets a `needs_relogin`
+  flag, shown as `needs re-login` in `/accounts list`. Accounts marked `needs_relogin` are
+  skipped by account rotation and cannot be pinned with `/accounts pin` until you sign in again;
+  run `/accounts add` or `/login` and sign in as that account to refresh its tokens and clear
+  the flag.
+- Transient refresh failures (network errors, timeouts, server errors, or gateway interference)
+  do not mark `needs_relogin` or remove anything; hax keeps the credentials and tries again
+  later.
+- If refresh is rejected while serving a request and the session is not hard-pinned, hax switches
+  within that request to a healthy sibling account and prints
+  `codex: account <label> session expired — refresh rejected; switched to account <next>`,
+  updating the session's account binding to the new account. If the session is hard-pinned to
+  the rejected account, or no healthy sibling remains, the hard pin is respected and the
+  request fails with an error naming the account and telling you to run `/accounts add` to
+  re-login or `/accounts unpin` to allow another account. Only explicit `/accounts remove` or
+  `/logout` removes accounts from `auth.json`.
+
+### Token refresh, rotation, and quota failover
+
+Refreshing an expired access token after a 401/403 is separate from switching accounts on
+quota exhaustion and from a rejected refresh token grant (described above). On a 401/403 from
+a hax-managed credential, hax refreshes that same account's token and retries it once; if the
+refreshed request fails again with a 401, hax keeps that account and reports the authentication
+failure rather than switching accounts, on pinned and unpinned sessions alike. Sign in again
+for that account or switch accounts explicitly to continue.
+
+On a Codex pool of hax-managed logins, quota failover is enabled by Codex's built-in policy and
+moves serving to another usable pool account only on a non-midstream HTTP 429 carrying
+`x-codex-rate-limit-reached-type: workspace_owner_usage_limit_reached` or
+`x-codex-rate-limit-reached-type: workspace_member_usage_limit_reached`. Ordinary rate-limit
+429s, shared workspace credit depletion without those markers, 5xx responses, timeouts,
+transport or stream errors, mid-stream failures, and 401/403 responses never trigger quota
+failover. Failover stays on the same `codex` route, model, endpoint, and wire format, never
+overrides a hard pin, and never rewrites `active_account_id` in `auth.json`. Each switch prints
+`<route>: switched to account <label>`; once every pool account is exhausted or unavailable, hax
+reports that all pool accounts are quota-exhausted and suggests retrying later or running
+`/accounts`.
+
+`accounts.strategy` controls steady-state selection between turns: `failover` (the default)
+keeps the current selection, while `round-robin` advances to the next usable pool account once
+per top-level user turn (one prompt plus all of its tool calls and model round-trips until the
+model stops asking for tools). Within a user turn, round-robin itself holds that account across
+every tool call, model round-trip, compaction subrequest, internal continuation, and same-account
+transport retry; an eligible quota failover or rejected-refresh fallback can still move an
+unpinned session when its policy requires it. Hard `/accounts pin` overrides both strategies.
+Rotation state lives in memory only and never persists a hard pin or changes `auth.json`
+defaults. Configure `accounts.strategy` globally or as `providers.codex.accounts.strategy` (or
+set `HAX_ACCOUNTS_STRATEGY` for global strategy resolution — per-route config still wins; see
+[configuration.md](./configuration.md#credential-pools)).
 
 Alternatively, hax picks up credentials written by the official codex CLI:
 
@@ -56,14 +128,16 @@ hax --provider=codex
 
 CLI credentials are borrowed read-only: hax never modifies `~/.codex/auth.json` and never refreshes
 its token, so when it expires, rerun `codex` — or `/login` once to switch to a hax-managed login,
-which takes precedence whenever both exist.
+which takes precedence whenever both exist. Borrowed CLI credentials are a single login rather
+than a hax-managed pool: account rotation and quota failover only run on hax-managed pool logins.
 
 hax reads `model` and `model_reasoning_effort` from `~/.codex/config.toml` as provider defaults. If
 none is configured, choose a model with `/model` or pass `--model`.
 
-`/usage` shows subscription windows reported by ChatGPT. Codex does not report monetary cost per
-response, so any `~$` amount is an API-equivalent estimate from model metadata, not a charge against
-the subscription.
+`/usage` shows subscription windows reported by ChatGPT for the credential currently serving the
+session, labeled with that account's email when known (else its account id), even when that is not
+the pool's `active` default. Codex does not report monetary cost per response, so any `~$` amount is
+an API-equivalent estimate from model metadata, not a charge against the subscription.
 
 Codex serves some models a smaller default context window than they support — the `/model` picker
 shows the sanctioned ceiling as "272k context (up to 872k)". A `catalog.models` override (see
@@ -262,6 +336,8 @@ Common fields:
 | `api` | `openai-completions` (default), `openai-responses`, `anthropic-messages`, or `catalog`. |
 | `model_apis` | Model-id globs mapped to `api` dialects; the first match sets that model's protocol. |
 | `api_key_env` | Name of the environment variable holding the key; recommended. |
+| `api_key_pool_env` | Comma-separated environment variable names forming a multi-key pool for this route. |
+| `accounts` | Nested `strategy`, `storage`, and `quota_*` pool settings (also accepted as flat `accounts.<key>` members). |
 | `api_key` | Literal key, or `$VAR` to read an environment variable. |
 | `sort_models` | Sort this provider's model picker newest-first (default); `off` keeps server order. |
 | `catalog_id` | Provider id in models.dev for cost/context metadata; unset means none. |
@@ -308,9 +384,59 @@ different field, or to `off` for one that rejects it. Turn `reasoning_required` 
 that rejects tool calls without their reasoning, such as a proxy to DeepSeek without a
 `catalog_id`; it takes effect once the field is known from `catalog_id` or `reasoning_roundtrip`.
 
-Every provider reads only its own block; for a custom provider, the only environment variable read
-is the one named by `api_key_env`. Provider names cannot contain `.`; a block named after a shipped
-provider configures that provider rather than replacing it.
+Every provider reads only its own block; for a custom provider, the credential environment
+variables read are the one named by `api_key_env` and any names listed in `api_key_pool_env` (plus
+any `$VAR` references you write in `api_key` or `extra_headers`). Provider names cannot contain `.`;
+a block named after a shipped provider configures that provider rather than replacing it.
+
+### Account pools on custom routes
+
+To rotate across several API keys for one route, list environment variable names (not keys) in
+`api_key_pool_env` and set `accounts.strategy` to `"round-robin"` for per-turn rotation or
+`"failover"` to stay on one key until quota failover moves it. Secrets remain in the environment:
+they are never written to `auth.json` and never printed by `/accounts list`. Export the variables
+before starting hax:
+
+```sh
+export ACME_KEY_A=first-key-from-acme
+export ACME_KEY_B=second-key-from-acme
+```
+
+```json
+{
+  "provider": "acme",
+  "model": "acme-large",
+  "providers": {
+    "acme": {
+      "base_url": "https://api.acme.example/v1",
+      "api_key_pool_env": "ACME_KEY_A, ACME_KEY_B",
+      "accounts": {
+        "strategy": "round-robin",
+        "quota_failover": true,
+        "quota_header": "x-acme-quota-reason",
+        "quota_markers": "key_quota_exhausted"
+      }
+    }
+  }
+}
+```
+
+In this example `ACME_KEY_A` and `ACME_KEY_B` are placeholder names: pick your own environment
+variable names and substitute the header and marker values your provider's documentation defines
+for a per-key quota limit. The pool never rotates on an ordinary rate-limit 429 without a
+matching allow-listed marker or `accounts.quota_error_codes` entry, and quota failover on custom
+routes stays off unless `accounts.quota_failover` is `true` and at least one profile or non-empty
+allow-list source is valid. Use `/accounts list` to see the variable names, and pin or unpin a
+variable with `/accounts pin ACME_KEY_B` and `/accounts unpin` to hold or release it for this
+process; manage pool membership itself by editing `api_key_pool_env` and restarting hax.
+
+Custom routes can also store accounts in `auth.json` instead of environment variables by setting
+`"accounts": { "storage": "cred_store" }` under `providers.<id>`, with rows under that exact route
+id key. Custom store pools support `/accounts list`, `pin`, `unpin`, and `remove` locally (never
+revoking tokens over the network), and the same `accounts.strategy` and opt-in quota-failover
+rules. `/accounts add` does not add rows to a custom store pool today — it prints
+`api_key_pool_env` setup guidance. Full key defaults, value formats, precedence, and marker
+matching rules are in [configuration.md](./configuration.md#credential-pools).
 
 ### One-off endpoints
 

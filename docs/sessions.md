@@ -40,14 +40,83 @@ The first line of a file identifies the session:
 | `timestamp` | Creation time, UTC. |
 | `cwd` | Directory the session belongs to. |
 | `provider`, `model`, `effort`, `preset` | The selection the session started with. |
+| `account` | Pool account binding the session started with (canonical pool key or env var name); omitted when none. |
 | `model_label` | Display name; present only when it differs from `model`. |
 | `git_branch`, `git_commit`, `git_subject` | HEAD at session start, when in a repository. |
 | `forked_from` | Source session id on a `/fork`; the copied items carry `inherited`. |
 
 ### Selection (`"type": "selection"`)
 
-A complete provider/model/effort/preset snapshot, written when the selection changes mid-session
-(for example a `/model` switch). Absent fields mean "unset", not "unchanged".
+A complete provider/model/effort/preset/account snapshot, written when the selection changes
+mid-session (for example a `/model` switch or an `/accounts pin`). Like the session header, its
+fields sit at the top level of the JSON object (`object["account"]`, not inside a nested object).
+Absent fields mean "unset", not "unchanged", so an omitted `account` clears any account binding
+from an earlier record.
+
+| Field | Meaning |
+| --- | --- |
+| `provider`, `model`, `effort`, `preset` | Restored provider and model selection fields; omitted when unset. |
+| `model_label` | Display name; present only when it differs from `model`. |
+| `account` | Preferred pool account key for this session; omitted when no account is bound. |
+
+`account` identifies a pool credential without storing a secret. On Codex pools and custom
+store-backed pools it is the canonical pool key: `<len>:<email>|<account_id>` when the account
+has an email (`<len>` is the byte length of the email, as in `17:alice@example.com|acct-1`), or
+bare `<account_id>` when no email is known. On `api_key_pool_env` environment pools it is the
+environment variable name (such as `ACME_KEY_A`), never the API key value. Scripts should treat
+`account` as an opaque string and ignore it when absent.
+
+The initial value is stored in the header when a session file is first written. Later metadata
+updates — `/accounts pin`, `/accounts unpin`, `/accounts remove` on an attached custom store pool,
+provider/model/effort changes, forks, and session resume — stage the current account in the log,
+and a new `selection` record is appended just before the next conversation item is written. The
+file is append-only and is never rewritten mid-turn, so `account` reflects the binding at the last
+staged metadata update. On Codex pools an automatic round-robin or quota-failover switch during a
+turn moves the credential serving requests while keeping the session's bound `account` key in
+place (and does not itself emit a `selection` record). On environment and custom store pools
+`account` at a metadata write reflects the pool's current selection at that write.
+
+### Resuming a saved account
+
+When resuming (`-c`, `--resume`, `/resume`) a session whose latest header or `selection` snapshot
+has a non-empty `account`, hax applies that account as a preferred starting binding, never as a
+hard pin: a hard `/accounts pin` made during the old run is never restored as a hard pin, and
+resuming never rewrites `active_account_id` in `auth.json`. While unpinned, the account is served
+first and can still fail over to a sibling on eligible quota exhaustion under the pool's normal
+rules (see [providers.md](./providers.md#codex) and
+[configuration.md](./configuration.md#credential-pools)).
+
+What happens on Codex pools when the saved account cannot be used as-is:
+
+- Present and refreshable: hax refreshes the account's token if it is near expiry and binds the
+  session to it as a preferred (unpinned) account. Later quota failover can move serving to a
+  sibling without hard-pinning or changing `active_account_id`.
+- Missing, unusable, or permanently rejected on refresh: if the saved pool key is no longer in
+  the pool, is marked `needs_relogin` or `disabled`, or fails its resume-time token refresh with a
+  terminal grant rejection (which leaves the row in `auth.json` marked `needs_relogin`), hax picks
+  a healthy pool sibling — preferring a usable `active_account_id` default and otherwise the
+  first usable account — and prints one notice
+  `codex: session account unavailable — using <label>`. That fallback binding replaces `account`
+  in staged session metadata, so the next session write records the account actually adopted.
+  A legacy bare `account_id` matching several stored accounts picks the store default among them
+  (else the first match) and instead prints
+  `codex: session account unavailable — multiple accounts match <id>; using <label>`. If no
+  usable pool account exists at all, resume proceeds without adopting a new binding and later
+  requests report the pool's login or quota state.
+- Temporarily unavailable on resume: when refreshing the saved account before resume fails
+  transiently (network failure, timeout, server error, or gateway interference rather than a
+  permanent grant rejection), hax stops and fails closed with
+  `cannot resume saved account <account>: temporarily unavailable — retry resume later`.
+  Interactive `/resume` checks on a separate temporary provider first, so your current
+  conversation and session file are left untouched. Startup `-c`/`--resume` and
+  `hax -p --resume=ID` exit nonzero with the same message rather than adopting another account,
+  and the recorded `account` in the session file is never overwritten.
+
+On `api_key_pool_env` key pools and custom store pools, a saved `account` that is still present
+(and enabled, with a token, for store rows) is selected as a preferred unpinned account on resume.
+If it is no longer in the pool's config or `auth.json` list, resume keeps the pool's ordinary
+initial selection instead and continues without a Codex-style mismatch notice or retry-later
+error. Hard pins from `/accounts pin` remain runtime-only on every pool kind.
 
 ### Undo (`"type": "undo"`)
 

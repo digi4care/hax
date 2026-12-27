@@ -7,6 +7,7 @@
 
 #include "agent.h"
 #include "provider.h"
+#include "select.h"
 #include "xalloc.h"
 #include "providers/codex.h"
 #include "providers/codex_login.h"
@@ -128,6 +129,9 @@ void login_command(struct agent_state *state, const char *argument)
                    strcmp(provider_stable_id(state->provider), method->provider_id) == 0;
         if (live)
             method->adopt(state->provider);
+        else if (!state->provider)
+            select_provider(state,
+                            method->provider_id); /* attach first login in no-provider state */
         else
             ui_note("run /provider to switch to %s", method_label(method));
     }
@@ -137,9 +141,20 @@ void login_command(struct agent_state *state, const char *argument)
 
 void logout_command(struct agent_state *state, const char *argument)
 {
+    char *provider_name = NULL;
+    char *parse_error = NULL;
+    if (codex_logout_parse_args(argument, &provider_name, &parse_error) != 0) {
+        ui_error("%s", parse_error ? parse_error : "invalid /logout arguments");
+        free(parse_error);
+        free(provider_name);
+        disp_sync_external_line(&state->render->disp);
+        return;
+    }
+
     const struct login_method *method = NULL;
-    if (argument && *argument) {
-        method = resolve_argument(state, argument);
+    if (provider_name) {
+        method = resolve_argument(state, provider_name);
+        free(provider_name);
         if (!method)
             return;
     } else {

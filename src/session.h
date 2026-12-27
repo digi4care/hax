@@ -29,6 +29,7 @@ struct session_header {
     const char *model_label; /* recorded only when it differs from model */
     const char *effort;
     const char *preset;
+    const char *account; /* pinned provider account id, or NULL when the provider has none */
 };
 
 /* Build the header record, stamping the format and hax versions and probing the current git
@@ -47,6 +48,7 @@ struct session_meta {
     char *model;
     char *effort;
     char *preset;
+    char *account; /* may be NULL in old files and for providers without account pools */
 };
 
 void session_meta_free(struct session_meta *meta);
@@ -62,14 +64,14 @@ struct session_log;
  * Returns NULL when recording is disabled or the state path cannot be resolved. */
 struct session_log *session_log_open(const char *provider, const char *model,
                                      const char *model_label, const char *effort,
-                                     const char *preset);
+                                     const char *preset, const char *account);
 
 /* Opens path for append. loaded_item_count is the number of items already represented in the file.
  * Pass the file's recorded selection so session_log_set_meta can detect a run-time override; a
  * label is not part of a selection, so it arrives through session_log_set_meta instead.
  * Returns NULL when recording is disabled or path cannot be opened for append. */
 struct session_log *session_log_resume(const char *path, const char *provider, const char *model,
-                                       const char *effort, const char *preset,
+                                       const char *effort, const char *preset, const char *account,
                                        size_t loaded_item_count);
 
 /* Appends items not previously written. All writer functions accept a NULL log. */
@@ -79,7 +81,11 @@ void session_log_append(struct session_log *log, const struct item *items, size_
  * Later changes are written immediately before the next appended item, so an unused selection does
  * not alter a resumed or forked conversation. */
 void session_log_set_meta(struct session_log *log, const char *provider, const char *model,
-                          const char *model_label, const char *effort, const char *preset);
+                          const char *model_label, const char *effort, const char *preset,
+                          const char *account);
+
+/* Borrowed pinned account id recorded with this session, or NULL. */
+const char *session_log_account(const struct session_log *log);
 
 /* Drop a staged, unwritten selection record so the next append does not commit it. For a log
  * about to be closed or reset: a synthetic conversation-ending append must not record a

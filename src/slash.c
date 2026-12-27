@@ -17,6 +17,7 @@
 #include "session.h"
 #include "session_picker.h"
 #include "xalloc.h"
+#include "commands/accounts.h"
 #include "commands/login.h"
 #include "commands/session_cmd.h"
 #include "commands/tasks.h"
@@ -92,6 +93,7 @@ static void run_tasks(const struct command_call *call);
 static void run_usage(const struct command_call *call);
 static void run_login(const struct command_call *call);
 static void run_logout(const struct command_call *call);
+static void run_accounts(const struct command_call *call);
 static void run_help(const struct command_call *call);
 static void provider_id_choices(struct agent_state *state, const char *preceding,
                                 struct completion *choices);
@@ -114,6 +116,7 @@ static void login_provider_choices(struct agent_state *state, const char *preced
                                    struct completion *choices);
 static void logout_provider_choices(struct agent_state *state, const char *preceding,
                                     struct completion *choices);
+static const char *accounts_later_usage(const char *preceding);
 
 /* Registry order is also /help order. */
 static const struct slash_command COMMANDS[] = {
@@ -241,6 +244,15 @@ static const struct slash_command COMMANDS[] = {
         .display = COMMAND_DISPLAY_MANAGED,
         .handler = run_logout,
         .argument_choices = logout_provider_choices,
+    },
+    {
+        .name = "accounts",
+        .summary = "manage the codex account pool",
+        .usage = "[list|add|remove <account>|pin <account>|unpin]",
+        .display = COMMAND_DISPLAY_MANAGED,
+        .handler = run_accounts,
+        .argument_choices = accounts_argument_choices,
+        .later_usage = accounts_later_usage,
     },
     {
         .name = "help",
@@ -863,6 +875,18 @@ static void run_login(const struct command_call *call)
 static void run_logout(const struct command_call *call)
 {
     logout_command(call->state, call->argument);
+}
+
+static void run_accounts(const struct command_call *call)
+{
+    accounts_command(call->state, call->argument);
+}
+
+static const char *accounts_later_usage(const char *preceding)
+{
+    if (strcmp(preceding, "unpin") == 0)
+        return NULL;
+    return strcmp(preceding, "remove") == 0 || strcmp(preceding, "pin") == 0 ? "<account>" : NULL;
 }
 
 static void login_provider_choices(struct agent_state *state, const char *preceding,

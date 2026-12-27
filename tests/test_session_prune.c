@@ -51,7 +51,7 @@ static void fixture_free(struct fixture *f)
 static char *write_session(const char *cwd, struct session_log **keep_open)
 {
     EXPECT(chdir(cwd) == 0);
-    struct session_log *log = session_log_open("test", "model", NULL, NULL, NULL);
+    struct session_log *log = session_log_open("test", "model", NULL, NULL, NULL, NULL);
     EXPECT(log != NULL);
     if (!log)
         return xstrdup("/nonexistent");
@@ -224,7 +224,7 @@ static void test_resume_does_not_recreate_removed_session(void)
     fixture_init(&f);
     char *path = write_session(f.project_a, NULL);
     EXPECT(unlink(path) == 0);
-    struct session_log *log = session_log_resume(path, "test", "model", NULL, NULL, 0);
+    struct session_log *log = session_log_resume(path, "test", "model", NULL, NULL, NULL, 0);
     EXPECT(log == NULL);
     expect_missing(path);
 

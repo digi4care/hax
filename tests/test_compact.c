@@ -458,7 +458,7 @@ static void test_keeps_one_session(void)
     struct agent_session session;
     init_session(&session);
     struct provider provider = {.name = "test", .stream = mock_stream};
-    struct session_log *session_log = session_log_open("test", "model", NULL, NULL, NULL);
+    struct session_log *session_log = session_log_open("test", "model", NULL, NULL, NULL, NULL);
     EXPECT(session_log != NULL);
     session_log_append(session_log, session.items, session.n_items);
     char *path = xstrdup(session_log_path(session_log));
@@ -706,7 +706,7 @@ static void test_resumed_session_floors_at_seed(void)
     struct agent_session session;
     init_session(&session);
     struct provider provider = {.name = "test", .stream = mock_stream};
-    struct session_log *session_log = session_log_open("test", "model", NULL, NULL, NULL);
+    struct session_log *session_log = session_log_open("test", "model", NULL, NULL, NULL, NULL);
     EXPECT(session_log != NULL);
     session_log_append(session_log, session.items, session.n_items);
     char *path = xstrdup(session_log_path(session_log));

@@ -1,12 +1,21 @@
 /* SPDX-License-Identifier: MIT */
+#include <errno.h>
+#include <fcntl.h>
+#include <jansson.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include <sys/wait.h>
 
 #include "agent_core.h"
 #include "catalog.h"
+#include "config.h"
+#include "cred_store.h"
 #include "effort.h"
 #include "harness.h"
 #include "item.h"
@@ -18,7 +27,11 @@
 #include "tool.h"
 #include "turn.h"
 #include "xalloc.h"
+#include "providers/codex_accounts.h"
+#include "providers/codex_auth.h"
+#include "providers/http_provider.h"
 #include "system/clock.h"
+#include "text/base64.h"
 
 static void test_session_append(void)
 {
@@ -477,7 +490,7 @@ static void test_resync_effort_stages_log_selection(void)
     struct provider provider = {.name = "test", .list_efforts = resync_list_efforts};
     struct agent_session session;
     init_resync_session(&session, &provider);
-    struct session_log *log = session_log_open("test", "model-a", NULL, session.effort, NULL);
+    struct session_log *log = session_log_open("test", "model-a", NULL, session.effort, NULL, NULL);
     EXPECT(log != NULL);
 
     store_efforts_up_to_high(&provider);
@@ -1098,8 +1111,422 @@ static void test_prepare_resumed(void)
     agent_session_free(&session);
 }
 
-int main(void)
+/* ---- provider-account-rotation: prepare_resumed preferred tests ---- */
+
+static struct {
+    int set_preferred_calls;
+    int pin_calls;
+    char preferred_arg[512];
+    enum provider_preferred_result preferred_result;
+    char account_id_return[512];
+} fake_state;
+
+static const char *fake_account_id(const struct provider *p)
 {
+    (void)p;
+    return fake_state.account_id_return;
+}
+static int fake_pin_account(struct provider *p, const char *id)
+{
+    (void)p;
+    (void)id;
+    fake_state.pin_calls++;
+    return 0;
+}
+static enum provider_preferred_result fake_set_preferred(struct provider *p, const char *id)
+{
+    (void)p;
+    fake_state.set_preferred_calls++;
+    snprintf(fake_state.preferred_arg, sizeof(fake_state.preferred_arg), "%s", id ? id : "");
+    if (fake_state.preferred_result == PROVIDER_PREFERRED_MISSING)
+        snprintf(fake_state.account_id_return, sizeof(fake_state.account_id_return), "%s",
+                 "17:alice@example.com|W1");
+    return fake_state.preferred_result;
+}
+
+static void reset_fake_state(enum provider_preferred_result r, const char *acct)
+{
+    memset(&fake_state, 0, sizeof(fake_state));
+    fake_state.preferred_result = r;
+    snprintf(fake_state.account_id_return, sizeof(fake_state.account_id_return), "%s",
+             acct ? acct : "");
+}
+
+static void make_fake_provider(struct provider *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->name = "mock";
+    p->account_id = fake_account_id;
+    p->pin_account = fake_pin_account;
+    p->set_preferred_account = fake_set_preferred;
+}
+
+static void test_prepare_resumed_preferred_ok(void)
+{
+    reset_fake_state(PROVIDER_PREFERRED_OK, "15:bob@example.com|W1");
+    struct provider provider;
+    make_fake_provider(&provider);
+    struct session_meta recorded = {
+        .provider = "mock", .model = "mock-model", .account = "15:bob@example.com|W1"};
+    struct agent_session session = {0};
+    session.model = xstrdup("mock-model");
+    agent_session_add_user(&session, "hello");
+    setenv("HAX_NO_SESSION", "0", 1);
+    char *dir = t_tempdir();
+    char *path = xasprintf("%s/session.jsonl", dir);
+    FILE *f = fopen(path, "w");
+    if (f)
+        fclose(f);
+
+    struct agent_resumed resumed;
+    int rc = agent_session_prepare_resumed(&session, &provider, path, &recorded, NULL, &resumed);
+    EXPECT(rc == 0);
+    EXPECT(fake_state.set_preferred_calls == 1);
+    EXPECT_STR_EQ(fake_state.preferred_arg, "15:bob@example.com|W1");
+    EXPECT(fake_state.pin_calls == 0);
+    EXPECT(resumed.session_log != NULL);
+    EXPECT_STR_EQ(provider_account_id(&provider), "15:bob@example.com|W1");
+    if (resumed.session_log) {
+        EXPECT_STR_EQ(session_log_account(resumed.session_log), "15:bob@example.com|W1");
+        session_log_close(resumed.session_log);
+    }
+    free(path);
+    agent_session_free(&session);
+    unsetenv("HAX_NO_SESSION");
+}
+
+static void test_prepare_resumed_missing(void)
+{
+    reset_fake_state(PROVIDER_PREFERRED_MISSING, "16:gone@example.com|W1");
+    struct provider provider;
+    make_fake_provider(&provider);
+    struct session_meta recorded = {
+        .provider = "mock", .model = "mock-model", .account = "16:gone@example.com|W1"};
+    struct agent_session session = {0};
+    session.model = xstrdup("mock-model");
+    agent_session_add_user(&session, "hello");
+    setenv("HAX_NO_SESSION", "0", 1);
+    char *dir = t_tempdir();
+    char *path = xasprintf("%s/session.jsonl", dir);
+    FILE *f = fopen(path, "w");
+    if (f)
+        fclose(f);
+
+    struct agent_resumed resumed;
+    int rc = agent_session_prepare_resumed(&session, &provider, path, &recorded, NULL, &resumed);
+    EXPECT(rc == 0);
+    EXPECT(fake_state.set_preferred_calls == 1);
+    EXPECT_STR_EQ(fake_state.preferred_arg, "16:gone@example.com|W1");
+    EXPECT(fake_state.pin_calls == 0);
+    EXPECT_STR_EQ(provider_account_id(&provider), "17:alice@example.com|W1");
+    /* prepare_resumed rebinds the staged session meta to the provider's D3 fallback binding
+     * (not the missing recorded key) and drains no notices itself. */
+    EXPECT(resumed.session_log != NULL);
+    if (resumed.session_log) {
+        EXPECT_STR_EQ(session_log_account(resumed.session_log), "17:alice@example.com|W1");
+        session_log_close(resumed.session_log);
+    }
+    free(path);
+    agent_session_free(&session);
+    unsetenv("HAX_NO_SESSION");
+}
+
+static void test_prepare_resumed_unavailable(void)
+{
+    reset_fake_state(PROVIDER_PREFERRED_UNAVAILABLE, "15:bob@example.com|W1");
+    struct provider provider;
+    make_fake_provider(&provider);
+    struct session_meta recorded = {
+        .provider = "mock", .model = "mock-model", .account = "15:bob@example.com|W1"};
+    struct agent_session session = {0};
+    session.model = xstrdup("mock-model");
+    agent_session_add_user(&session, "hello");
+    setenv("HAX_NO_SESSION", "0", 1);
+    char *dir = t_tempdir();
+    char *path = xasprintf("%s/session.jsonl", dir);
+    FILE *f = fopen(path, "w");
+    if (f)
+        fclose(f);
+
+    struct agent_resumed resumed;
+    /* prepare_resumed fails closed before touching session_log on UNAVAILABLE; agent.c and
+     * oneshot.c format AGENT_RESUME_UNAVAILABLE_ERROR_FMT for the caller. */
+    int rc = agent_session_prepare_resumed(&session, &provider, path, &recorded, NULL, &resumed);
+    EXPECT(rc == -1);
+    EXPECT(resumed.session_log == NULL);
+    EXPECT_STR_EQ(AGENT_RESUME_UNAVAILABLE_ERROR_FMT,
+                  "cannot resume saved account %s: temporarily unavailable — retry resume later");
+    free(path);
+    agent_session_free(&session);
+    unsetenv("HAX_NO_SESSION");
+}
+
+static void test_prepare_resumed_no_account(void)
+{
+    reset_fake_state(PROVIDER_PREFERRED_OK, "15:bob@example.com|W1");
+    struct provider provider;
+    make_fake_provider(&provider);
+    struct session_meta recorded = {.provider = "mock", .model = "mock-model", .account = NULL};
+    struct agent_session session = {0};
+    session.model = xstrdup("mock-model");
+    agent_session_add_user(&session, "hello");
+    setenv("HAX_NO_SESSION", "1", 1);
+
+    struct agent_resumed resumed;
+    int rc = agent_session_prepare_resumed(&session, &provider, "/nonexistent/session.jsonl",
+                                           &recorded, NULL, &resumed);
+    EXPECT(rc == 0);
+    EXPECT(fake_state.set_preferred_calls == 0);
+    EXPECT(fake_state.pin_calls == 0);
+    agent_session_free(&session);
+    unsetenv("HAX_NO_SESSION");
+}
+
+/* D4: resume stages the chosen binding into session_log; later live failover drift does not
+ * rewrite log->account until an explicit session_log_set_meta rebind. */
+static void test_prepare_resumed_d4(void)
+{
+    reset_fake_state(PROVIDER_PREFERRED_OK, "B_key");
+    struct provider provider;
+    make_fake_provider(&provider);
+    struct session_meta recorded = {.provider = "mock", .model = "mock-model", .account = "B_key"};
+    struct agent_session session = {0};
+    session.model = xstrdup("mock-model");
+    agent_session_add_user(&session, "hello");
+    setenv("HAX_NO_SESSION", "0", 1);
+    char *dir = t_tempdir();
+    char *path = xasprintf("%s/session.jsonl", dir);
+    FILE *f = fopen(path, "w");
+    if (f)
+        fclose(f);
+
+    struct agent_resumed resumed;
+    int rc = agent_session_prepare_resumed(&session, &provider, path, &recorded, NULL, &resumed);
+    EXPECT(rc == 0);
+    EXPECT(fake_state.set_preferred_calls == 1);
+    EXPECT_STR_EQ(provider_account_id(&provider), "B_key");
+    EXPECT(resumed.session_log != NULL);
+
+    /* Simulate live failover moving provider serving to A after resume. */
+    snprintf(fake_state.account_id_return, sizeof(fake_state.account_id_return), "A_key");
+    EXPECT_STR_EQ(provider_account_id(&provider), "A_key");
+    EXPECT_STR_EQ(session_log_account(resumed.session_log), "B_key");
+
+    agent_session_add_user(&session, "after drift");
+    session_log_append(resumed.session_log, session.items, session.n_items);
+    FILE *rf = fopen(path, "rb");
+    EXPECT(rf != NULL);
+    if (rf) {
+        char buf[8192];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, rf);
+        buf[n] = '\0';
+        fclose(rf);
+        EXPECT(strstr(buf, "after drift") != NULL);
+        EXPECT(strstr(buf, "A_key") == NULL); /* drift never persisted as account binding */
+    }
+
+    /* Explicit meta update (rebind) is what stages a new account on the log. */
+    session_log_set_meta(resumed.session_log, "mock", session.model, NULL, NULL, NULL,
+                         provider_account_id(&provider));
+    EXPECT_STR_EQ(session_log_account(resumed.session_log), "A_key");
+    if (resumed.session_log)
+        session_log_close(resumed.session_log);
+    free(path);
+    agent_session_free(&session);
+    unsetenv("HAX_NO_SESSION");
+}
+
+static void t_rr_09_seed_pool(char **key_a_out)
+{
+    const char *emails[] = {"a@example.com", "b@example.com"};
+    const char *ids[] = {"W_a", "W_b"};
+    json_t *entry = NULL;
+    char *key_a = NULL;
+    for (int i = 0; i < 2; i++) {
+        long long exp_at = time(NULL);
+        char *claims = xasprintf("{\"email\":\"%s\",\"exp\":%lld}", emails[i], exp_at);
+        char *payload = base64url_encode(claims, strlen(claims), NULL);
+        char *jwt = xasprintf("aGVhZGVy.%s.c2ln", payload);
+        json_t *acct = json_pack("{s:s, s:s, s:s, s:s}", "access_token", jwt, "refresh_token", "rt",
+                                 "account_id", ids[i], "id_token", jwt);
+        json_t *next = codex_accounts_entry_upsert(entry, acct);
+        json_decref(entry);
+        json_decref(acct);
+        entry = next;
+        free(claims);
+        free(payload);
+        free(jwt);
+        char *k = codex_account_pool_key(emails[i], ids[i]);
+        if (i == 0) {
+            key_a = k;
+        } else {
+            free(k);
+        }
+    }
+    EXPECT(entry && codex_accounts_entry_set_active(entry, key_a) == 0);
+    EXPECT(cred_store_set("codex", entry) == 0);
+    json_decref(entry);
+    *key_a_out = key_a;
+}
+
+static void t_rr_09_serving_id(struct http_auth_source *src, char out[64])
+{
+    char **h = src->ops->headers(src->state, "s", 1);
+    const char *val = NULL;
+    for (int i = 0; h && h[i]; i++) {
+        if (strncmp(h[i], "chatgpt-account-id: ", 20) == 0) {
+            val = h[i] + 20;
+            break;
+        }
+    }
+    snprintf(out, 64, "%s", val ? val : "");
+    string_array_free(h);
+}
+
+/* T-RR-09 child worker: run turn 1 independently in this fresh process, signal readiness on
+ * ready_fd, block on go_fd barrier until both children finished turn 1, then run turn 2. */
+static int t_rr_09_child_main(int argc, char **argv)
+{
+    alarm(20); /* Never hang if parent dies or pipe protocol breaks. */
+    if (argc < 5)
+        _exit(2);
+    const char *out_path = argv[2];
+    int ready_fd = atoi(argv[3]);
+    int go_fd = atoi(argv[4]);
+    /* Harness constructor resets HOME on process start; re-apply parent's store location. */
+    const char *store_home = getenv("T_RR_09_HOME");
+    if (store_home) {
+        setenv("HOME", store_home, 1);
+        setenv("XDG_STATE_HOME", store_home, 1);
+    }
+    config_set_override("accounts.strategy", "round-robin");
+    struct http_auth_source src;
+    if (codex_auth_source(NULL, &src) != 0)
+        _exit(2);
+
+    char id1[64], id2[64];
+    src.ops->begin_user_turn(src.state); /* Turn 1: rr_hold_once keeps initial A */
+    t_rr_09_serving_id(&src, id1);
+    if (write(ready_fd, "R", 1) != 1)
+        _exit(3);
+    char c = 0;
+    ssize_t n;
+    do {
+        n = read(go_fd, &c, 1);
+    } while (n < 0 && errno == EINTR);
+    if (n != 1)
+        _exit(4);
+
+    src.ops->begin_user_turn(src.state); /* Turn 2: advances A -> B */
+    t_rr_09_serving_id(&src, id2);
+    src.ops->destroy(src.state);
+
+    json_t *obj = json_pack("{s:s, s:s, s:i}", "turn1", id1, "turn2", id2, "pid", (int)getpid());
+    int ok = obj && json_dump_file(obj, out_path, 0) == 0;
+    json_decref(obj);
+    config_set_override("accounts.strategy", NULL);
+    _exit(ok ? 0 : 5);
+}
+
+static void test_t_rr_09_multiproc(void)
+{
+    char exe[4096];
+    ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    EXPECT(len > 0);
+    exe[len > 0 ? len : 0] = '\0';
+    char *dir = t_tempdir();
+    setenv("XDG_STATE_HOME", dir, 1);
+    setenv("HOME", dir, 1);
+    setenv("T_RR_09_HOME", dir, 1);
+    char *key_a = NULL;
+    t_rr_09_seed_pool(&key_a);
+    config_set_override("accounts.strategy", "round-robin");
+
+    int rp[2], gp[2];
+    EXPECT(pipe(rp) == 0);
+    EXPECT(pipe(gp) == 0);
+    char *out0 = xasprintf("%s/child0.json", dir);
+    char *out1 = xasprintf("%s/child1.json", dir);
+    char *outs[2] = {out0, out1};
+    pid_t pids[2];
+    for (int i = 0; i < 2; i++) {
+        pids[i] = fork();
+        EXPECT(pids[i] >= 0);
+        if (pids[i] == 0) {
+            close(rp[0]);
+            close(gp[1]);
+            fcntl(rp[1], F_SETFD, 0);
+            fcntl(gp[0], F_SETFD, 0);
+            char rbuf[16], gbuf[16];
+            snprintf(rbuf, sizeof(rbuf), "%d", rp[1]);
+            snprintf(gbuf, sizeof(gbuf), "%d", gp[0]);
+            char *cargv[] = {exe, "--t-rr-09-child", outs[i], rbuf, gbuf, NULL};
+            execv(exe, cargv);
+            _exit(127);
+        }
+    }
+    close(rp[1]);
+    close(gp[0]);
+    char ready[2] = {0};
+    size_t got = 0;
+    while (got < 2) {
+        struct pollfd pfd = {.fd = rp[0], .events = POLLIN};
+        int pr = poll(&pfd, 1, 10000);
+        if (pr < 0 && errno == EINTR)
+            continue;
+        if (pr <= 0)
+            break;
+        ssize_t n = read(rp[0], ready + got, 2 - got);
+        if (n > 0)
+            got += (size_t)n;
+        else if (n == 0)
+            break;
+    }
+    EXPECT(got == 2 && ready[0] == 'R' && ready[1] == 'R');
+    void (*old_pipe)(int) = signal(SIGPIPE, SIG_IGN);
+    EXPECT(write(gp[1], "GG", 2) == 2);
+    signal(SIGPIPE, old_pipe);
+    close(rp[0]);
+    close(gp[1]);
+    for (int i = 0; i < 2; i++) {
+        int status = 0;
+        EXPECT(waitpid(pids[i], &status, 0) == pids[i]);
+        EXPECT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    for (int i = 0; i < 2; i++) {
+        json_t *res = json_load_file(outs[i], 0, NULL);
+        EXPECT(res != NULL);
+        if (res) {
+            const char *t1 = json_string_value(json_object_get(res, "turn1"));
+            const char *t2 = json_string_value(json_object_get(res, "turn2"));
+            EXPECT(t1 && strcmp(t1, "W_a") == 0);
+            EXPECT(t2 && strcmp(t2, "W_b") == 0);
+            EXPECT(json_integer_value(json_object_get(res, "pid")) == (json_int_t)pids[i]);
+            json_decref(res);
+        }
+    }
+    char *store_path = cred_store_file_path();
+    json_t *store_root = json_load_file(store_path, 0, NULL);
+    EXPECT(store_root != NULL);
+    if (store_root) {
+        json_t *entry = json_object_get(store_root, "codex");
+        const char *active = json_string_value(json_object_get(entry, "active_account_id"));
+        EXPECT(active && strcmp(active, key_a) == 0);
+        EXPECT(json_array_size(json_object_get(entry, "accounts")) == 2);
+        json_decref(store_root);
+    }
+    free(store_path);
+    cred_store_delete("codex");
+    config_set_override("accounts.strategy", NULL);
+    unsetenv("T_RR_09_HOME");
+    free(key_a);
+    free(out0);
+    free(out1);
+}
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "--t-rr-09-child") == 0)
+        return t_rr_09_child_main(argc, argv);
     /* First: the catalog refresh starts at most once per process. */
     test_prepare_resumed_starts_catalog_refresh();
     test_session_append();
@@ -1142,5 +1569,11 @@ int main(void)
     test_compact_failures_clear();
     test_prepare_resumed();
     test_prepare_resumed_skips_metadata_wait();
+    test_prepare_resumed_preferred_ok();
+    test_prepare_resumed_missing();
+    test_prepare_resumed_unavailable();
+    test_prepare_resumed_no_account();
+    test_prepare_resumed_d4();
+    test_t_rr_09_multiproc();
     T_REPORT();
 }

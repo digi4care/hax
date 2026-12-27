@@ -39,6 +39,9 @@ struct sse_request_state {
     struct transfer_tick tick;
     CURL *curl; /* borrowed; needed to classify body bytes by response status */
     long retry_after_ms;
+    char rate_limit_reached_type[64];
+    char custom_quota_marker[64];
+    const char *quota_marker_header; /* borrowed for duration of http_sse_post_ex */
 };
 
 struct buffered_request_state {
@@ -213,11 +216,48 @@ static long parse_retry_after_ms(const char *value, size_t len)
     return (long)(retry_at - now) * 1000;
 }
 
+static void capture_rate_limit_marker(char *value, size_t len, char *out, size_t out_size)
+{
+    while (len > 0 && (*value == ' ' || *value == '\t')) {
+        value++;
+        len--;
+    }
+    while (len > 0 && (value[len - 1] == ' ' || value[len - 1] == '\t' || value[len - 1] == '\r' ||
+                       value[len - 1] == '\n'))
+        len--;
+    out[0] = '\0';
+    /* Never truncate an oversized value into a valid marker. */
+    if (len == 0 || len >= out_size)
+        return;
+    memcpy(out, value, len);
+    out[len] = '\0';
+}
+
+static int marker_header_name_valid(const char *name)
+{
+    if (!name || !*name)
+        return 0;
+    for (const char *p = name; *p; p++)
+        if (*p == ':' || *p == '\r' || *p == '\n' || (unsigned char)*p < 32)
+            return 0;
+    return 1;
+}
+
 static size_t capture_sse_header(char *data, size_t size, size_t count, void *user)
 {
     static const char retry_after[] = "Retry-After:";
+    static const char marker[] = "x-codex-rate-limit-reached-type:";
     struct sse_request_state *state = user;
     size_t len = size * count;
+
+    /* A new HTTP status line (proxy CONNECT response, 1xx informational block, or the final
+     * response) starts a fresh header block: quota/retry markers from an earlier block must
+     * never be attributed to this response. */
+    if (len >= 5 && memcmp(data, "HTTP/", 5) == 0) {
+        state->rate_limit_reached_type[0] = '\0';
+        state->custom_quota_marker[0] = '\0';
+        state->retry_after_ms = 0;
+    }
 
     if (len >= sizeof(retry_after) - 1 &&
         strncasecmp(data, retry_after, sizeof(retry_after) - 1) == 0) {
@@ -225,6 +265,18 @@ static size_t capture_sse_header(char *data, size_t size, size_t count, void *us
             parse_retry_after_ms(data + sizeof(retry_after) - 1, len - (sizeof(retry_after) - 1));
         if (delay_ms > 0)
             state->retry_after_ms = delay_ms;
+    } else if (len >= sizeof(marker) - 1 && strncasecmp(data, marker, sizeof(marker) - 1) == 0) {
+        capture_rate_limit_marker(data + sizeof(marker) - 1, len - (sizeof(marker) - 1),
+                                  state->rate_limit_reached_type,
+                                  sizeof(state->rate_limit_reached_type));
+    }
+    if (marker_header_name_valid(state->quota_marker_header)) {
+        size_t name_len = strlen(state->quota_marker_header);
+        if (len > name_len && data[name_len] == ':' &&
+            strncasecmp(data, state->quota_marker_header, name_len) == 0)
+            capture_rate_limit_marker(data + name_len + 1, len - name_len - 1,
+                                      state->custom_quota_marker,
+                                      sizeof(state->custom_quota_marker));
     }
     return len;
 }
@@ -252,9 +304,10 @@ static size_t receive_sse_data(char *data, size_t size, size_t count, void *user
     return len;
 }
 
-int http_sse_post(const char *url, const char *const *headers, const char *body, size_t body_len,
-                  long idle_timeout_s, sse_cb callback, void *user, http_tick_cb tick,
-                  void *tick_user, struct http_response *response)
+int http_sse_post_ex(const char *url, const char *const *headers, const char *body, size_t body_len,
+                     long idle_timeout_s, sse_cb callback, void *user, http_tick_cb tick,
+                     void *tick_user, const char *quota_marker_header,
+                     struct http_response *response)
 {
     memset(response, 0, sizeof(*response));
 
@@ -274,6 +327,8 @@ int http_sse_post(const char *url, const char *const *headers, const char *body,
     struct sse_request_state state = {
         .tick = {.callback = tick, .user = tick_user},
         .curl = curl,
+        .quota_marker_header =
+            marker_header_name_valid(quota_marker_header) ? quota_marker_header : NULL,
     };
     struct traced_sse_callback traced = {.callback = callback, .user = user};
     if (trace_enabled())
@@ -316,6 +371,10 @@ int http_sse_post(const char *url, const char *const *headers, const char *body,
 
     response->status = status;
     response->retry_after_ms = state.retry_after_ms;
+    memcpy(response->rate_limit_reached_type, state.rate_limit_reached_type,
+           sizeof(response->rate_limit_reached_type));
+    memcpy(response->custom_quota_marker, state.custom_quota_marker,
+           sizeof(response->custom_quota_marker));
     if (state.tick.cancelled) {
         response->cancelled = 1;
     } else if (result != CURLE_OK) {
@@ -329,6 +388,14 @@ int http_sse_post(const char *url, const char *const *headers, const char *body,
     sse_parser_free(&state.parser);
     buf_free(&state.error_body);
     return result == CURLE_OK ? 0 : -1;
+}
+
+int http_sse_post(const char *url, const char *const *headers, const char *body, size_t body_len,
+                  long idle_timeout_s, sse_cb callback, void *user, http_tick_cb tick,
+                  void *tick_user, struct http_response *response)
+{
+    return http_sse_post_ex(url, headers, body, body_len, idle_timeout_s, callback, user, tick,
+                            tick_user, NULL, response);
 }
 
 static size_t receive_buffered_data(char *data, size_t size, size_t count, void *user)

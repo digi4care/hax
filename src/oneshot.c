@@ -145,6 +145,7 @@ static void emit_json_session_record(struct oneshot_state *state)
         .model_label = session->model_label,
         .effort = session->effort,
         .preset = (preset && *preset) ? preset : NULL,
+        .account = provider_account_id(state->provider),
     };
     emit_json_record(state, session_header_to_json(&header));
     free(cwd);
@@ -276,14 +277,25 @@ static int open_session(struct oneshot_state *state, const struct hax_opts *opti
         transcript_log_open(session->system_prompt, session->tools, session->n_tools);
     if (options->resume_path) {
         struct agent_resumed resumed;
-        agent_session_prepare_resumed(session, provider, options->resume_path, &loaded.meta,
-                                      state->transcript, &resumed);
+        int prepared = agent_session_prepare_resumed(session, provider, options->resume_path,
+                                                     &loaded.meta, state->transcript, &resumed);
+        if (prepared != 0) {
+            hax_err(AGENT_RESUME_UNAVAILABLE_ERROR_FMT,
+                    loaded.meta.account ? loaded.meta.account : "");
+            session_loaded_free(&loaded);
+            return -1;
+        }
         session_loaded_free(&loaded);
         state->session_log = resumed.session_log;
+        char *notice;
+        while ((notice = provider_take_notice(provider)) != NULL) {
+            hax_warn("%s", notice);
+            free(notice);
+        }
     } else if (agent_recording_enabled(provider)) {
-        state->session_log =
-            session_log_open(agent_provider_log_name(provider), session->model,
-                             session->model_label, session->effort, config_str("preset"));
+        state->session_log = session_log_open(agent_provider_log_name(provider), session->model,
+                                              session->model_label, session->effort,
+                                              config_str("preset"), provider_account_id(provider));
     }
     return 0;
 }
@@ -585,6 +597,13 @@ static void run_user_turn(struct oneshot_state *state, const char *prompt, int m
         loop_params.hooks.tool_seen = json_tool_seen;
     }
     agent_loop_run(&loop_params, loop_result);
+    /* A mid-request account rotation sets a one-shot notice on the provider; report it on
+     * stderr so --json stdout stays machine-readable. */
+    char *account_notice;
+    while ((account_notice = provider_take_notice(state->provider)) != NULL) {
+        hax_warn("%s", account_notice);
+        free(account_notice);
+    }
 }
 
 /* Settle the finished run — records drained, tasks resolved, usage priced — and report its
@@ -665,6 +684,15 @@ int oneshot_run(struct provider *provider, const char *prompt, const struct hax_
      * run_user_turn to record. */
     enum agent_signal startup_stop = agent_interrupt_signal();
     enum agent_signal stop = startup_stop == AGENT_SIGNAL_ABORT ? startup_stop : AGENT_SIGNAL_NONE;
+    /* Rotate the turn's credential once BEFORE pre-send compaction when this run will rotate,
+     * and tell the loop not to advance a second time; non-rotating continuations stay on the
+     * current credential for both compaction and the model POST. */
+    if (startup_stop == AGENT_SIGNAL_NONE &&
+        (prompt || agent_session_resume_tail(&state.session) != AGENT_RESUME_TAIL_CLEAN)) {
+        provider_begin_user_turn(state.provider);
+        agent_loop_note_user_turn_begun();
+    }
+
     /* The REPL's compaction before a send: the loop compacts only at seams it reaches itself,
      * so a resumed record over the threshold is compacted here. */
     if (startup_stop == AGENT_SIGNAL_NONE && compact_due(&state.session, state.provider, prompt)) {

@@ -282,9 +282,111 @@ static void test_symlink_aliases_share_transaction_lock(void)
     free(destination);
 }
 
+static enum cred_store_verdict pool_update(json_t *entry, json_t **replacement, void *ctx)
+{
+    int child = *(int *)ctx;
+    const char *key = child == 1 ? "c1" : "c2";
+    json_t *accounts = json_object_get(entry, "accounts");
+    if (!json_is_object(accounts)) {
+        accounts = json_object();
+        json_object_set_new(entry, "accounts", accounts);
+    }
+    json_t *acc = json_object_get(accounts, key);
+    if (!json_is_object(acc)) {
+        acc = json_pack("{s:i}", "count", 0);
+        json_object_set(accounts, key, acc);
+        json_decref(acc);
+        acc = json_object_get(accounts, key);
+    }
+    json_t *c = json_object_get(acc, "count");
+    int n = json_is_integer(c) ? (int)json_integer_value(c) : 0;
+    json_object_set_new(acc, "count", json_integer(n + 1));
+    *replacement = json_deep_copy(entry);
+    /* preserve unrelated top-level field custom_meta on codex entry */
+    if (!json_object_get(entry, "custom_meta"))
+        json_object_set_new(entry, "custom_meta", json_pack("{s:i}", "keep", 42));
+    json_decref(*replacement);
+    *replacement = json_deep_copy(entry);
+    return CRED_STORE_WRITE;
+}
+
+/* T-ID-06 pool-style mutation. */
+static void test_pool_mutation_preserves_fields(void)
+{
+    scratch_state_home();
+    json_t *entry = json_pack("{s:o}", "custom_meta", json_pack("{s:i}", "keep", 42));
+    /* ensure codex entry exists with custom_meta */
+    json_t *wrapped = json_pack("{s:o}", "codex", entry);
+    /* write via set? use cred_store_set for codex with custom_meta only */
+    json_decref(wrapped);
+    json_t *e = json_pack("{s:o}", "custom_meta", json_pack("{s:i}", "keep", 42));
+    EXPECT(cred_store_set("codex", e) == 0);
+    json_decref(e);
+
+    /* mode 0600 check */
+    char *path = cred_store_file_path();
+    struct stat st;
+    EXPECT(stat(path, &st) == 0);
+    EXPECT((st.st_mode & 0777) == 0600);
+    free(path);
+
+    /* concurrent children */
+    char *destination = cred_store_file_path();
+    const char *homes[] = {t_tempdir(), t_tempdir()};
+    pid_t children[2] = {-1, -1};
+    int child_ids[2] = {1, 2};
+    for (size_t i = 0; i < 2; i++) {
+        char *directory = xasprintf("%s/hax", homes[i]);
+        EXPECT(fs_mkdir_p(directory) == 0);
+        char *alias = xasprintf("%s/auth.json", directory);
+        EXPECT(symlink(destination, alias) == 0);
+        free(alias);
+        free(directory);
+        children[i] = fork();
+        EXPECT(children[i] >= 0);
+        if (children[i] == 0) {
+            if (setenv("XDG_STATE_HOME", homes[i], 1) != 0)
+                _exit(1);
+            for (int u = 0; u < 10; u++) {
+                if (cred_store_update("codex", pool_update, &child_ids[i]) != 1)
+                    _exit(1);
+            }
+            _exit(0);
+        }
+    }
+    for (size_t i = 0; i < 2; i++) {
+        if (children[i] < 0)
+            continue;
+        int status = 0;
+        pid_t waited;
+        do {
+            waited = waitpid(children[i], &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        EXPECT(waited == children[i] && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    json_t *loaded = cred_store_get("codex");
+    EXPECT(loaded != NULL);
+    if (loaded) {
+        json_t *cm = json_object_get(loaded, "custom_meta");
+        EXPECT(json_is_object(cm));
+        if (cm)
+            EXPECT(json_integer_value(json_object_get(cm, "keep")) == 42);
+        json_t *accounts = json_object_get(loaded, "accounts");
+        EXPECT(json_is_object(accounts));
+        if (accounts) {
+            json_t *a1 = json_object_get(accounts, "c1");
+            json_t *a2 = json_object_get(accounts, "c2");
+            EXPECT(json_integer_value(json_object_get(a1, "count")) == 10);
+            EXPECT(json_integer_value(json_object_get(a2, "count")) == 10);
+        }
+        json_decref(loaded);
+    }
+    free(destination);
+}
 int main(void)
 {
     test_symlink_aliases_share_transaction_lock();
+    test_pool_mutation_preserves_fields();
     test_missing_store();
     test_set_get_delete_roundtrip();
     test_store_mode_0600();

@@ -1,9 +1,17 @@
 /* SPDX-License-Identifier: MIT */
+#include <limits.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include "harness.h"
 #include "system/clock.h"
 #include "transport/retry.h"
+
+static int tick_abort_once(void *user)
+{
+    (void)user;
+    return 1;
+}
 
 static void test_response_classification(void)
 {
@@ -27,6 +35,27 @@ static void test_response_classification(void)
 
     EXPECT(retry_should_attempt(-1, 200, NULL) == 0);
     EXPECT(retry_should_attempt(-1, 201, NULL) == 0);
+
+    /* Sub-branches of result==0 / 2xx / 5xx range guards. */
+    EXPECT(retry_should_attempt(0, 100, NULL) == 0);
+    EXPECT(retry_should_attempt(1, 100, NULL) == 0);
+    EXPECT(retry_should_attempt(-1, 600, NULL) == 0);
+
+    /* Terminal-429 JSON body shape branches (non-JSON, non-object error, type/code strings). */
+    EXPECT(retry_should_attempt(-1, 429, "not valid json {") == 1);
+    EXPECT(retry_should_attempt(-1, 429, "{}") == 1);
+    EXPECT(retry_should_attempt(-1, 429, "{\"error\":123}") == 1);
+    EXPECT(retry_should_attempt(
+               -1, 429, "{\"error\":{\"type\":\"rate_limit\",\"code\":\"usage_limit_reached\"}}") ==
+           0);
+    EXPECT(retry_should_attempt(
+               -1, 429, "{\"error\":{\"type\":\"rate_limit\",\"code\":\"not_a_real_code_xyz\"}}") ==
+           1);
+
+    /* retry_sleep_with_tick delay<=0 and NULL tick branches. */
+    EXPECT(retry_sleep_with_tick(0, NULL, NULL) == 0);
+    EXPECT(retry_sleep_with_tick(0, tick_abort_once, NULL) == 1);
+    EXPECT(retry_sleep_with_tick(5, NULL, NULL) == 0);
 }
 
 static void test_terminal_429_errors(void)
@@ -166,6 +195,36 @@ static void test_sleep_cancellation(void)
     EXPECT(elapsed_ms < 200);
 }
 
+static void test_retry_ac5_edge_arms(void)
+{
+    EXPECT(retry_should_attempt(-1, 429, "{\"error\":{\"type\":42}}") == 1);
+    EXPECT(retry_should_attempt(-1, 429, "{\"error\":{\"code\":42}}") == 1);
+
+    int calls = 0;
+    EXPECT(retry_sleep_with_tick(0, never_cancel, &calls) == 0);
+    EXPECT(calls == 1);
+    EXPECT(retry_sleep_with_tick(-10, never_cancel, &calls) == 0);
+    EXPECT(calls == 2);
+
+    struct retry_policy zero_base = {.max_attempts = 2, .base_delay_ms = 0, .max_delay_ms = 100};
+    EXPECT(retry_delay_ms(&zero_base, 0) == 0);
+    struct retry_policy zero_max = {.max_attempts = 2, .base_delay_ms = 50, .max_delay_ms = 0};
+    EXPECT(retry_delay_ms(&zero_max, 0) == 0);
+
+    struct retry_policy normal = {.max_attempts = 2, .base_delay_ms = 100, .max_delay_ms = 1000};
+    long neg_attempt = retry_delay_ms(&normal, -3);
+    EXPECT(neg_attempt >= 75 && neg_attempt <= 125);
+
+    struct retry_policy base_above_max = {
+        .max_attempts = 2, .base_delay_ms = 500, .max_delay_ms = 100};
+    long capped_base = retry_delay_ms(&base_above_max, 0);
+    EXPECT(capped_base >= 0 && capped_base <= 100);
+
+    struct retry_policy huge = {
+        .max_attempts = 2, .base_delay_ms = LONG_MAX, .max_delay_ms = LONG_MAX};
+    EXPECT(retry_delay_ms(&huge, 0) == LONG_MAX);
+}
+
 static void test_sleep_completes(void)
 {
     int calls = 0;
@@ -178,6 +237,24 @@ static void test_sleep_completes(void)
     EXPECT(calls >= 1);
 }
 
+static void test_retry_delay_jitter_cap_after_multiply(void)
+{
+    struct retry_policy tight = {.max_attempts = 2, .base_delay_ms = 100, .max_delay_ms = 100};
+    struct retry_policy wide = {.max_attempts = 2, .base_delay_ms = 100, .max_delay_ms = 1000};
+    int saw_cap = 0;
+    for (int i = 0; i < 80 && !saw_cap; i++) {
+        struct timespec ts = {0, 2000000L};
+        nanosleep(&ts, NULL);
+        long tight_d = retry_delay_ms(&tight, 0);
+        long wide_d = retry_delay_ms(&wide, 0);
+        EXPECT(tight_d <= 100);
+        EXPECT(wide_d <= 1000);
+        if (tight_d == 100 && wide_d > 100)
+            saw_cap = 1;
+    }
+    EXPECT(saw_cap == 1);
+}
+
 int main(void)
 {
     test_response_classification();
@@ -187,5 +264,7 @@ int main(void)
     test_default_policy_config();
     test_sleep_cancellation();
     test_sleep_completes();
+    test_retry_ac5_edge_arms();
+    test_retry_delay_jitter_cap_after_multiply();
     T_REPORT();
 }

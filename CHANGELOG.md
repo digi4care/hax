@@ -7,6 +7,44 @@ notes (see [docs/releasing.md](docs/releasing.md)).
 
 ## [Unreleased]
 
+### Added
+
+- Codex can hold several ChatGPT accounts in one pool: `/login` adds another account, `/accounts`
+  manages them (`list`, `add`, `remove`, `pin`, `unpin`), and `/logout` signs out the active
+  account (use `/accounts remove` to remove one from the pool).
+- When a pooled Codex account hits its own plan usage limit, hax switches directly to another
+  usable account in the pool, keeping the same model, endpoint, and provider route, and prints a
+  switch notice on stderr. Ordinary rate-limit 429s, shared workspace credit depletion, 5xx,
+  timeout or stream errors, and 401/403 responses do not trigger quota failover; it only runs
+  when an account pool is configured, matches a known Codex quota marker, and is not pinned.
+- Providers that use API keys can rotate across several keys via `api_key_pool_env`, a
+  comma-separated list of environment variable names in provider config. `/accounts` works on
+  key and custom store-backed pools (`accounts.storage: "cred_store"`) on their own route without
+  mixing pools across routes, and `/usage` shows which Codex account is being queried.
+- Non-Codex pools can opt into quota failover per route with `accounts.quota_failover` (off by
+  default) plus `accounts.classifier` or exact `accounts.quota_header`, `accounts.quota_markers`,
+  or `accounts.quota_error_codes` allow-lists. Quota failover switches only on matching 429 markers,
+  never overrides a hard pin or changes `auth.json` defaults, and tries each pool credential at
+  most once per pass with switch notices.
+
+### Changed
+
+- Resuming a saved Codex session prefers its recorded account without hard-pinning it, and falls
+  back with a notice if that account is missing; if it is temporarily unreachable, resume stops
+  so you can retry later. Rotation state (pool cursor and in-memory quota exhaustion) stays in
+  memory per process and never rewrites `auth.json` defaults.
+- `accounts.strategy` (`failover` by default, `round-robin` to opt in, or per provider via
+  `providers.<id>.accounts.strategy`) controls how pools rotate; round-robin advances once per
+  top-level user turn. Invalid `accounts.strategy` values in config are rejected with a warning.
+
+### Fixed
+
+- A ChatGPT login whose token refresh is rejected stays in `auth.json` marked `needs re-login`
+  instead of being deleted. Unpinned sessions fall back to a healthy pool account with a notice,
+  while hard-pinned sessions fail naming that account; signing in again restores it. A repeated
+  401 after a successful token refresh never switches to another account or workspace: hax keeps
+  the current account and reports the authentication failure.
+
 ## [0.8.0] - 2026-12-22
 
 ### Added

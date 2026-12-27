@@ -204,6 +204,10 @@ const char *config_source(const char *key);
 /* Validate a value against the setting's choices, kind, and bounds. */
 int config_value_valid(const struct config_setting *setting, const char *value);
 
+/* Exact, case-sensitive validation of an accounts rotation strategy ("failover" or
+ * "round-robin"). */
+int config_accounts_strategy_valid(const char *value);
+
 /* Describe the accepted values for a validation error. Writes an empty string for unrestricted
  * string settings. */
 void config_value_hint(const struct config_setting *setting, char *buffer, size_t size);

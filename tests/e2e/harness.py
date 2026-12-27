@@ -461,6 +461,7 @@ class Terminal:
         server_dir = scratch_dir()
         conf = server_dir / "tmux.conf"
         conf.write_text(_TMUX_CONF)
+        self._exit_status_file = server_dir / "exit.status"
         # -u: treat the panes as UTF-8 whatever the host locale says.
         self._tmux = [tmux, "-u", "-S", str(server_dir / "tmux.sock"), "-f", str(conf)]
         self._keep = False
@@ -482,7 +483,16 @@ class Terminal:
             stderr=subprocess.DEVNULL,
         )
         columns, rows = size
-        command = shlex.join([str(hax_binary()), *(args or [])])
+        # tmux 3.4 does not populate pane_dead_status for this binary, so record the real exit
+        # code ourselves via the pane's shell instead of relying on #{pane_dead_status}.
+        inner = shlex.join([str(hax_binary()), *(args or [])])
+        command = shlex.join(
+            [
+                "/bin/sh",
+                "-c",
+                f"{inner}; printf '%s' $? > {shlex.quote(str(self._exit_status_file))}",
+            ]
+        )
         # -N: until the server listens, fail rather than start a daemonized one in its place.
         new_session = [*self._tmux, "-N", "new-session", "-d", "-s", "hax"]
         new_session += ["-x", str(columns), "-y", str(rows), "-c", str(workdir), command]
@@ -615,10 +625,18 @@ class Terminal:
 
     def wait_exit(self, timeout: float = 10) -> int:
         """Wait for hax to exit and return its exit status."""
-        _, stopped = self._poll(lambda _, pane: pane.dead, timeout)
-        if stopped:
-            self._fail(f"hax did not exit: {stopped}")
-        return int(self._pane().status)
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._exit_status_file.exists():
+                text = self._exit_status_file.read_text().strip()
+                if text != "":
+                    return int(text)
+            pane = self._pane()
+            if pane.dead and time.monotonic() > deadline:
+                self._fail("hax did not exit: timed out waiting for exit status")
+            if not pane.dead and time.monotonic() > deadline:
+                self._fail(f"hax did not exit: timed out after {timeout:g}s")
+            time.sleep(0.05)
 
     def _pane(self) -> _Pane:
         query = "#{pane_dead},#{pane_dead_status},#{cursor_flag},#{cursor_y}"
