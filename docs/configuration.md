@@ -451,7 +451,12 @@ one is set there.
   other providers' `auth.json` entries; `/accounts remove` never sends tokens to a network
   revocation endpoint. `/accounts pin` on a custom store pool requires that store pool to be
   attached on the currently running provider. `/accounts add` on these pools does not write
-  `auth.json` rows or run OAuth: it currently prints `api_key_pool_env` setup guidance instead.
+  `auth.json` rows or run OAuth: it prints store-specific guidance naming the route and its
+  `cred_store` account entries in `auth.json` (first note
+  `<route> uses a cred_store account pool (auth.json is not modified)`, then note
+  `to add: add an account entry to the cred_store "<route>" accounts array in auth.json, then restart hax`),
+  never `api_key_pool_env` setup guidance. Environment-key pools (`accounts.storage` unset or
+  `"env"`) keep their `api_key_pool_env` guidance from `/accounts add`.
   Custom store pools support `accounts.strategy` and opt-in quota failover just like key pools.
 
 Quota failover on non-Codex pools is fail-closed: it requires both `accounts.quota_failover`

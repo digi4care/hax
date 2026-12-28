@@ -111,9 +111,11 @@ have no provider-quota rotation (N/A).
 
 ## Credential pool storage and identity
 
-Pools live in the existing provider-agnostic `cred_store` entry (`src/cred_store.h`) keyed by
-canonical route ID (`"codex"` for Codex OAuth, and the exact route ID such as `"foo"` for a custom
-`providers.foo` store pool). An entry holds an `accounts` array plus `active_account_id`
+Codex OAuth and store-backed (`accounts.storage = "cred_store"`) pools live in the existing
+provider-agnostic `cred_store` entry (`src/cred_store.h`) keyed by canonical route ID (`"codex"`
+for Codex OAuth, and the exact route ID such as `"foo"` for a custom `providers.foo` store pool).
+Env-key pools (`api_key_pool_env`) do not have a `cred_store` pool entry. Each `cred_store` entry
+holds an `accounts` array plus `active_account_id`
 (local pool key of the default account). Legacy single-credential entries (credential fields at
 top level, no `accounts` array) load and behave identically and are not rewritten merely by read.
 
@@ -125,7 +127,8 @@ Persistence rules:
   unrelated fields in the provider entry.
 - `cred_store` lock protects persistence and refresh transactions only — never account selection,
   account reservation, or RR cursors. Store `active_account_id` changes only via explicit store
-  operations (`/login`, `/accounts add`, `/accounts remove`, `/logout`), never via failover.
+  operations (`/login`, Codex OAuth `/accounts add`, `/accounts remove`, `/logout`), never via
+  failover; guidance-only `/accounts add` on non-Codex pools never writes it.
 
 Codex pool key is canonical composite identity `(email, account_id)`:
 
@@ -177,10 +180,14 @@ Required invariants for every stored pool, independent of vendor:
 
 The shared account-pool mechanism is instantiated independently for each provider route — both
 shipped built-in providers and custom JSON-defined `providers.<id>` routes — and each instance
-owns its route's accounts and rotation state. Every pool is keyed by its route ID and holds its
-own `cred_store` membership, `active_account_id` default, RR cursor, pins, preferred bindings, and
-in-memory `quota_exhausted` marks. Each pool's state belongs to that route's instance alone, even
-when two routes use the same `base_url`, wire dialect, or environment variable name.
+owns its route's accounts and rotation state. Every pool is keyed by its route ID and owns its
+own selection and rotation state — serving index, RR cursor, pins, preferred bindings, and
+in-memory `quota_exhausted` marks. Codex OAuth and store-backed pools additionally own their
+`cred_store` membership and `active_account_id` default in that route's `cred_store` entry;
+env-key pools (`api_key_pool_env`) hold their member list from environment variable names in
+process configuration rather than `cred_store` rows and do not use an `active_account_id` store
+field. Each pool's state belongs to that route's instance alone, even when two routes use the
+same `base_url`, wire dialect, or environment variable name.
 
 Inside any one route's pool, `accounts.strategy` selects `failover` or `round-robin` with the
 cadence in Rotation strategy and cadence: `round-robin` advances once per top-level user turn and
@@ -224,9 +231,15 @@ generic pool engine, per-route adapters around it, no vendor-name branches in po
    to `ACCOUNTS_POOL_CODEX`, `ACCOUNTS_POOL_ENV`, `ACCOUNTS_POOL_STORE`, or `ACCOUNTS_POOL_NONE` and
    assigns `CODEX_VENDOR_OPS` (`login_add = codex_vendor_login_add` calling `codex_login_run`) or
    `STORE_VENDOR_OPS` (`POOL_CAP_STORE | POOL_CAP_REMOVE`, `login_add = NULL`). `/accounts add`
-   invokes OAuth login only through `CODEX_VENDOR_OPS.login_add`; `ACCOUNTS_POOL_ENV` and
-   `ACCOUNTS_POOL_STORE` routes print pool configuration guidance (`api_key_pool_env` names and
-   config keys) and leave `auth.json` unmodified on add.
+   invokes OAuth login only through `CODEX_VENDOR_OPS.login_add`. `ACCOUNTS_POOL_ENV` routes print
+   `api_key_pool_env` configuration guidance naming the route and
+   `providers.<id>.api_key_pool_env` and leave `auth.json` unmodified on add. `ACCOUNTS_POOL_STORE`
+   routes (routes with `accounts.storage = "cred_store"`) print store-specific guidance naming the
+   route and its `cred_store` account entries in `auth.json` via exact notes
+   `<route> uses a cred_store account pool (auth.json is not modified)` and
+   `to add: add an account entry to the cred_store "<route>" accounts array in auth.json, then restart hax`,
+   never telling the user to configure `api_key_pool_env`, and likewise leave `auth.json`
+   unmodified on add.
 4. **Custom `providers.<id>` routes (data-only defs have no C pointers)**: declarative pool config
    is registered in `PROVIDER_FIELDS` under `providers.<id>.accounts.*`: pool source
    (`api_key_pool_env` or `accounts.storage = "cred_store"` pool slots keyed by that exact route
@@ -371,8 +384,10 @@ Three states stay distinct:
    Never persisted across restart. `/accounts unpin` clears `pin_explicit` in memory.
 2. Preferred start (resumed session `account`): initial credential on resume with
    `pin_explicit = 0` — NOT a hard pin; session MAY fail over from it on eligible quota 429.
-3. Store default (`active_account_id`): fallback pool key when neither hard pin nor preferred
-   binding applies. Failover never changes it.
+3. Store default (`active_account_id`): on Codex OAuth and store-backed (`cred_store`) pools,
+   fallback pool key when neither hard pin nor preferred binding applies. Failover never changes
+   it; env-key pools select from their configured environment variable names and have no
+   `active_account_id` store default.
 
 Session metadata (v1) and D4:
 
@@ -448,8 +463,20 @@ Slash commands (extending `src/commands/accounts.c` and `src/slash.c`):
   `(email, account_id)` is inserted without overwriting existing entries; re-login of an existing
   key refreshes tokens. On non-Codex routes (`ACCOUNTS_POOL_ENV`, `ACCOUNTS_POOL_STORE`, or
   `ACCOUNTS_POOL_NONE`), `/accounts add` dispatches per route in `accounts.c` without calling
-  `codex_login_run` or modifying `auth.json` on add: it prints pool configuration guidance naming
-  `api_key_pool_env` configuration for that route.
+  `codex_login_run` or modifying `auth.json` on add:
+  - `ACCOUNTS_POOL_ENV` (environment-key pools) keeps its `api_key_pool_env` guidance: it names
+    that route and `providers.<id>.api_key_pool_env` (adding a new environment variable name to
+    the comma-separated list and restarting hax), and leaves `auth.json` untouched.
+  - `ACCOUNTS_POOL_STORE` (`accounts.storage = "cred_store"` store-backed pools) prints
+    store-specific guidance naming that route and its `cred_store` account entries in `auth.json`
+    with two `ui_note` lines (`<route>` = that route's ID):
+    `<route> uses a cred_store account pool (auth.json is not modified)` and
+    `to add: add an account entry to the cred_store "<route>" accounts array in auth.json, then restart hax`.
+    This guidance identifies the route's `cred_store` `accounts` array in `auth.json` and must
+    NOT mention `api_key_pool_env` or direct the user to configure an env-key pool. `/accounts add`
+    remains guidance-only on `ACCOUNTS_POOL_STORE`: it never writes or mutates `auth.json` itself.
+  - `ACCOUNTS_POOL_NONE` keeps its existing pool-less route guidance without running OAuth or
+    modifying `auth.json`.
 - `/accounts remove <account>`: removes only the named credential as above, confirming with
   `ui_note("removed codex account %s", label)` (`src/commands/accounts.c:149`). Confirmation uses
   `<label>` = email when known else `account_id` (existing label helper in `accounts.c`).

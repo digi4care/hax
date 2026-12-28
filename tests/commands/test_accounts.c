@@ -727,9 +727,9 @@ static void test_store_pool_list_and_add_routes(void)
     free(out);
 
     out = run_accounts(&f.state, "add");
-    EXPECT_STR_EQ(out, "storepool uses an api_key_pool_env key pool (auth.json is not modified)\n"
-                       "to add: set a new env var, add its name to "
-                       "providers.storepool.api_key_pool_env, and restart hax\n");
+    EXPECT_STR_EQ(out, "storepool uses a cred_store account pool (auth.json is not modified)\n"
+                       "to add: add an account entry to the cred_store \"storepool\" "
+                       "accounts array in auth.json, then restart hax\n");
     free(out);
 
     json_t *bad = json_pack("{s:o}", "accounts", json_string("not-array"));
