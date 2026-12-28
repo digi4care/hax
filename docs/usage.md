@@ -157,11 +157,13 @@ Codex pool when the current route has no pool. Typing `/accounts` with no argume
   tokens in place instead of adding a duplicate row, clears any `needs_relogin` mark, and makes
   that account the store default. It also reloads the live Codex login (or starts Codex when no
   provider is selected); reloading replaces a hard pin with that default. On an environment pool
-  or a custom store pool `/accounts add` never opens a browser and never writes `auth.json`: it
-  prints guidance to set a new environment variable, add its name to
-  `providers.<id>.api_key_pool_env`, and restart hax (custom store pools print this same guidance
-  rather than adding store rows). On a route with no pool it explains that only `codex` has an
-  account login flow and how to configure `api_key_pool_env`.
+  or a custom store pool `/accounts add` never opens a browser and never writes `auth.json`: an
+  environment pool keeps its `api_key_pool_env` guidance to set a new environment variable, add
+  its name to `providers.<id>.api_key_pool_env`, and restart hax; a custom store pool prints store-specific
+  guidance naming the route's `cred_store` account pool — add an account entry to the `cred_store`
+  `"<route>"` `accounts` array in `auth.json`, then restart hax — without referring to
+  `api_key_pool_env`. On a route with no pool it explains that only `codex` has an account login
+  flow and how to configure `api_key_pool_env`.
 - `/accounts pin <account>` hard-pins one enabled account in the current route's pool for this
   process. On Codex and custom store pools `<account>` can be the full canonical pool key, a
   unique email, or a unique raw account id. Target lookup tries the full pool key first, then the

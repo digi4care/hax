@@ -434,9 +434,12 @@ Custom routes can also store accounts in `auth.json` instead of environment vari
 `"accounts": { "storage": "cred_store" }` under `providers.<id>`, with rows under that exact route
 id key. Custom store pools support `/accounts list`, `pin`, `unpin`, and `remove` locally (never
 revoking tokens over the network), and the same `accounts.strategy` and opt-in quota-failover
-rules. `/accounts add` does not add rows to a custom store pool today — it prints
-`api_key_pool_env` setup guidance. Full key defaults, value formats, precedence, and marker
-matching rules are in [configuration.md](./configuration.md#credential-pools).
+rules. `/accounts add` does not add rows to a custom store pool itself — it prints store-specific
+guidance naming the route's `cred_store` account pool and telling you to add an account entry to
+the `cred_store` `<route>` `accounts` array in `auth.json` and restart hax (never
+`api_key_pool_env` setup guidance, which applies only to environment-key pools). Full key
+defaults, value formats, precedence, and marker matching rules are in
+[configuration.md](./configuration.md#credential-pools).
 
 ### One-off endpoints
 

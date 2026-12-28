@@ -1,26 +1,43 @@
 # Provider-account rotation within one route
 
-Status: `hax-hlj.1`–`.3` are closed and their v1 Codex baseline is implemented on
-`feature/provider-account-rotation` (commit `c592f6a`). Live validation in `hax-hlj.4` is paused:
-joint testing exposed `hax-hlj.8` (silent pool-account deletion on refresh rejection and stale-pin
-`not logged in`) and `hax-hlj.9` (`/accounts add` hardcoded to Codex login, zero `add` e2e tests).
-User directives of 2026-12-24 widen the architecture: pools must be pluggable for ALL vendors
-(built-in `DEFS[]` and custom `providers.<id>`), hold an uncapped number of accounts in code with
-N logged in = N visible and usable, and be guarded by hardened lifecycle tests. Those follow-ups
-are Beads `hax-hlj.10` (pluggable multi-vendor pools and non-destructive retention) and
-`hax-hlj.11` (test hardening and strict live protocol); both block `hax-hlj.4`.
+Status: `hax-hlj.1`–`.4` and `.8`–`.11` are closed, and the account-pool behavior described below is
+implemented in the tree. The v1 Codex baseline (`.1`–`.3`) was extended and hardened by
+`hax-hlj.8` (non-destructive retention of pool accounts on refresh rejection and explicit
+`needs_relogin` handling for pinned accounts) and `hax-hlj.9` (per-route `/accounts` dispatch and
+add-routing tests). User directives of 2026-12-24 widened the architecture to one reusable
+account-pool mechanism serving shipped built-in providers (`DEFS[]`) and custom JSON-defined
+`providers.<id>` routes — with an independent pool per route, an uncapped number of accounts in
+code, N logged in = N visible and usable, and hardened lifecycle tests (`hax-hlj.10`) and test
+hardening (`hax-hlj.11`). Beads `hax-hlj.4` (live validation), `hax-hlj.10`, and `hax-hlj.11` are
+closed.
 Companion test oracle: `docs/provider-account-rotation-tests.md`.
 
-Sections below describe the implemented v1 Codex/static-key baseline unless explicitly marked as
-the target contract of `.8`/`.9` (blocking bug fixes) or `.10` (pluggable multi-vendor extension,
-which supersedes the v1 Codex-only and "key pools never fail over" restrictions once `.10` lands).
+The shared route-agnostic pool engine lives in `src/providers/account_pool.c` (declared in
+`src/providers/account_pool.h`). Codex OAuth (`src/providers/codex_auth.c`), environment-key pools
+(`key_pool` in `src/providers/http_provider.c`), and store-backed pools (`store_pool` in
+`src/providers/http_provider.c`) each hold their own `pool_state` per resolved provider route.
+The shared account-pool mechanism is instantiated independently for each provider route, and each
+instance owns that route's accounts and rotation state.
 
-## Goal and non-goals
+## Goal and route scope
 
-Within one resolved route, HAX can rotate among multiple credentials of that route. A switch never
-changes route provider ID, `providers.<id>` config block, `base_url`, wire/API dialect, model ID,
-or request payload semantics. Only credential material and credential-bound auth headers
-(`chatgpt-account-id`) change; there is never cross-provider or cross-route failover.
+HAX provides reusable, independent account pools scoped to one resolved provider route. A route is
+a shipped built-in provider (such as `codex` or `openai`) or a custom JSON-defined `providers.<id>`
+block; each route has its own pool and its own rotation state, and all routes use the same pool
+engine. Pools are opt-in per route: Codex OAuth uses its `cred_store` pool, non-Codex built-in
+providers get a pool when configured with `api_key_pool_env` or `accounts.storage = "cred_store"`,
+and custom `providers.<id>` routes get a pool from `api_key_pool_env` or
+`accounts.storage = "cred_store"`. Within a route, `accounts.strategy` (global default `failover`,
+overridable per route) chooses how accounts rotate: `failover` stays
+on the selected account until an explicit user choice, preferred-resume fallback, or eligible
+route-specific quota failover, while `round-robin` advances once per top-level user turn and holds
+that account across every tool call, model round-trip, and retry of that turn. An account switch
+changes only which credential of that route serves the request and its credential-bound auth
+headers (`Authorization` and `chatgpt-account-id` on Codex OAuth, or `x-api-key` /
+`Authorization: Bearer` on static-key and store pools). In `http_provider`, endpoint and
+`request.body` are built once per stream call and `stream_retry` rebuilds headers on each retry
+attempt, so route provider ID, `providers.<id>` config block, `base_url`, endpoint path, wire/API
+dialect, model ID, and request payload semantics stay fixed on every switch.
 
 `provider_api_key(const char *config_prefix, const char *api_key_env)` (returning `const char *`,
 `src/providers/provider_config.h:57`) keeps its exact signature and single-key config behavior.
@@ -29,16 +46,19 @@ Pool resolution is an additive credential/auth-source mechanism alongside it, bu
 (`src/providers/stream_retry.h`) seams. Provider adapters never grow per-vendor retry or failover
 loop rewrites, and providers without a configured pool behave as before.
 
-Non-goals in v1: cross-provider or model fallback, wire-format changes, cost attribution,
-cross-process schedulers, rotation on bare 429/generic/shared limits, and A/B experimentation.
-Recovery-before-switch is not default or built now; it is only a possible future config variant.
-
 ## Route model
 
 Pools are opt-in per route (Option A): one exists only when configured or stored for that route.
-Distinct provider IDs/config blocks are distinct routes even sharing an env var. Option A covers
-Codex OAuth, `api_key_pool_env` key pools, and custom `providers.<id>` routes. Custom and key pools
-may do opt-in RR and explicit selection, never quota failover.
+Each pool draws from the source configured for that exact route — stored OAuth credentials in
+`cred_store` (for Codex OAuth), static API keys named in `api_key_pool_env` (`key_pool`), or static
+token slot rows in `cred_store` via `accounts.storage = "cred_store"` (`store_pool`) on custom
+`providers.<id>` and non-Codex built-in routes without their own OAuth `auth_source`. Custom store
+pools hold static `access_token` slots and perform no OAuth login or token refresh; OAuth login and
+refresh belong to Codex OAuth pools. Distinct provider IDs/config blocks are
+distinct routes even when they share an env var or `base_url`: `openai` and a custom
+`providers.my-openai` each have their own pool. Key and store pools support explicit selection,
+pin/unpin, and `round-robin` per user turn, and enable route-specific quota failover only when
+`accounts.quota_failover=true` is set together with a valid classifier source.
 
 Concrete static-key pool config (`api_key_pool_env`):
 
@@ -60,10 +80,28 @@ Concrete static-key pool config (`api_key_pool_env`):
   Anthropic Messages wire, `Authorization: Bearer <key>` otherwise; `anthropic-version` and extra
   headers unchanged. `http_provider_availability` is true iff at least one listed env var
   resolves non-empty; when none do, reason names the missing env var names.
-- On key pools in v1 `ops->failover` ALWAYS returns 0 and `ops->recover` ALWAYS returns 0 (no
-  quota failover or refresh; 401/403 is a plain auth error). `ops->account_id` returns current
+- On key pools `ops->recover` ALWAYS returns 0 (static keys never refresh; 401/403 is a plain auth
+  error). `ops->failover` returns 0 by default and switches via `pool_quota_failover_step` only
+  when `accounts.quota_failover` resolves `true`, a valid classifier source is configured (see
+  Error and quota policy), and no hard pin is set. `ops->account_id` returns current
   env-name pool key; `ops->pin_account` hard-pins that env name (rejected if not in pool);
   `ops->set_preferred` restores session `account` env-name binding non-explicitly.
+
+Store-backed pools (`accounts.storage = "cred_store"`):
+
+- Constructed by `store_pool_auth_source` in `http_provider_new` for routes without
+  `provider->auth.ops` and without `def->auth_source` when `resolve_route_storage` sees
+  `accounts.storage = "cred_store"`. When `accounts.storage` is unset or `"env"`,
+  `http_provider_new` selects `key_pool_auth_source` (attached when `api_key_pool_env` lists keys);
+  an invalid `accounts.storage` value warns and attaches no pool. Store pool rows come from the
+  `cred_store` entry keyed by `provider_canonical_id(name)`; each row supplies its `access_token`
+  and pool key (`<len>:<email>|<account_id>` or bare `account_id` fallback).
+- Rows are static token slots: `store_pool_recover` returns 0 and requests use the stored
+  `access_token` directly without token refresh. `store_pool_failover` follows the same
+  `accounts.quota_failover` + classifier-source opt-in and hard-pin rules as `key_pool` via
+  `pool_quota_failover_step`.
+  Header output uses `pool_headers_for_token` (`x-api-key` with `anthropic-version` on Anthropic
+  Messages wire, `Authorization: Bearer` otherwise).
 
 Route isolation: `opencode-zen` (`https://opencode.ai/zen/v1`) and `opencode-go`
 (`https://opencode.ai/zen/go/v1`) are separate `providers.<id>` blocks despite sharing
@@ -73,8 +111,11 @@ have no provider-quota rotation (N/A).
 
 ## Credential pool storage and identity
 
-Pools live in the existing provider-agnostic `cred_store` entry (`src/cred_store.h`) keyed by
-provider ID (`"codex"` for Codex). An entry holds an `accounts` array plus `active_account_id`
+Codex OAuth and store-backed (`accounts.storage = "cred_store"`) pools live in the existing
+provider-agnostic `cred_store` entry (`src/cred_store.h`) keyed by canonical route ID (`"codex"`
+for Codex OAuth, and the exact route ID such as `"foo"` for a custom `providers.foo` store pool).
+Env-key pools (`api_key_pool_env`) do not have a `cred_store` pool entry. Each `cred_store` entry
+holds an `accounts` array plus `active_account_id`
 (local pool key of the default account). Legacy single-credential entries (credential fields at
 top level, no `accounts` array) load and behave identically and are not rewritten merely by read.
 
@@ -86,7 +127,8 @@ Persistence rules:
   unrelated fields in the provider entry.
 - `cred_store` lock protects persistence and refresh transactions only — never account selection,
   account reservation, or RR cursors. Store `active_account_id` changes only via explicit store
-  operations (`/login`, `/accounts add`, `/accounts remove`, `/logout`), never via failover.
+  operations (`/login`, Codex OAuth `/accounts add`, `/accounts remove`, `/logout`), never via
+  failover; guidance-only `/accounts add` on non-Codex pools never writes it.
 
 Codex pool key is canonical composite identity `(email, account_id)`:
 
@@ -107,9 +149,9 @@ key. Static-key pool key is the env var name. Display label is `<email> (<accoun
 is known and `<account_id>` otherwise (for static-key pool entries label/key is env var name); UI
 displays labels while bindings and pins compare canonical pool keys.
 
-## Non-destructive pool lifecycle and uncapped cardinality (`hax-hlj.8`, target `.10`)
+## Non-destructive pool lifecycle and uncapped cardinality (`hax-hlj.8`)
 
-Blocking invariants for every stored pool, independent of vendor:
+Required invariants for every stored pool, independent of vendor:
 
 - Pool cardinality is uncapped in HAX code (dynamic JSON array / `size_t` counts). Logging in or
   adding N distinct accounts yields exactly N entries in `cred_store` `accounts[]` AND exactly N
@@ -134,41 +176,86 @@ Blocking invariants for every stored pool, independent of vendor:
   `codex is not logged in — run /login` while other pool members are healthy. Only explicit user
   removal clears a binding to that account, cleanly clearing a runtime pin aimed at it.
 
-## Pluggable multi-vendor pool architecture (`hax-hlj.10`, target)
+## Pluggable account pools per provider route (`hax-hlj.10`)
+
+The shared account-pool mechanism is instantiated independently for each provider route — both
+shipped built-in providers and custom JSON-defined `providers.<id>` routes — and each instance
+owns its route's accounts and rotation state. Every pool is keyed by its route ID and owns its
+own selection and rotation state — serving index, RR cursor, pins, preferred bindings, and
+in-memory `quota_exhausted` marks. Codex OAuth and store-backed pools additionally own their
+`cred_store` membership and `active_account_id` default in that route's `cred_store` entry;
+env-key pools (`api_key_pool_env`) hold their member list from environment variable names in
+process configuration rather than `cred_store` rows and do not use an `active_account_id` store
+field. Each pool's state belongs to that route's instance alone, even when two routes use the
+same `base_url`, wire dialect, or environment variable name.
+
+Inside any one route's pool, `accounts.strategy` selects `failover` or `round-robin` with the
+cadence in Rotation strategy and cadence: `round-robin` advances once per top-level user turn and
+holds the chosen account across subrequests. Eligible route-specific quota failover changes only
+the serving account; the route, endpoint, model, wire dialect, and request body stay the same.
+Each route supplies credentials from its configured pool source — Codex OAuth `cred_store` entries
+(with OAuth login and refresh), static token slot rows in `cred_store` for
+`accounts.storage = "cred_store"` pools, or `api_key_pool_env` static keys — and key/store pools
+enable quota failover per route with `accounts.quota_failover=true` plus a valid classifier source.
 
 C-idiomatic plug points: plain structs of function pointers plus declarative config data — one
-generic pool engine, vendor/route adapters around it, no vendor-name branches in pool policy.
+generic pool engine, per-route adapters around it, no vendor-name branches in pool policy.
 
-1. **Route-scoped pools and storage**: pools belong to the exact resolved route ID (`def->id`).
-   A custom `providers.foo` block has pool key `"foo"` in `cred_store` — never `"openai"`, never
-   `"codex"`, and never shared with another custom route even if `base_url`, `api`, or
-   `api_key_env` match. OAuth/bearer header injection (`Authorization: Bearer <token>` plus
-   `chatgpt-account-id` = raw workspace `account_id` on Codex) vs API-key header injection
-   (`x-api-key` on Messages wire with `anthropic-version` preserved, `Authorization: Bearer`
-   otherwise) is an adapter callback; model, endpoint, dialect, and body stay untouched.
-2. **Generic pool engine + adapter vtable**: pool membership, canonical key encode/decode,
-   target resolution (`pool key` -> unique label/email -> unique raw id with ambiguity error),
-   pin vs preferred (`D3`/`D4`), RR cursor on `begin_user_turn`, bounded `quota_exhausted`
-   failover pass with one summary, and notices live once in a route-agnostic pool module (not
-   `codex_auth`). It drives an `http_auth_source` (`http_auth_ops` vtable) and a vendor adapter
-   (`struct pool_vendor_ops`): `login_add`, `remove_revoke` (with explicit capability flags
-   distinguishing env-only pools), `key_of`/`label_of`, credential header/field extraction, and
-   pure `classify_quota(const struct http_quota_evidence *)`.
-3. **Built-in routes**: shipped `struct provider_def` entries reference a `pool_vendor` adapter
-   pointer (NULL = no pool adapter -> generic single-key behavior unchanged). Codex supplies its
-   existing login flow, `(email, account_id)` pool key, raw `account_id` header mapping, and Codex
-   header classifier. Static-key `api_key_pool_env` routes use a shared key-pool adapter (no
-   `login_add` handler -> `/accounts add` prints exact `api_key_pool_env` config guidance instead of
-   calling `codex_login_run`). Quota failover on any built-in route is governed by that route's
-   `classify_quota` and `accounts.quota_failover` opt-in: fail-closed (`false`/no eligible verdict)
-   until a vendor's marker family is verified and explicitly enabled in the route matrix.
-4. **Custom `providers.<id>` routes (data-only defs have no C pointers)**: declarative adapter
-   config registered in `PROVIDER_FIELDS` under `providers.<id>.accounts.*`: explicit pool source
-   (`api_key_pool_env`, or opt-in `cred_store` pool slots keyed by that exact route ID) and an
-   optional named compiled-in classifier profile (or explicit typed allow-list of exact header
-   names/values and JSON `error.code` strings — no regex/eval). Custom routes default to
-   `quota_failover` disabled and NEVER implicitly inherit Codex/OpenAI marker maps; RR and
-   pin/unpin/list work whenever a pool exists. Every switch stays strictly inside that route ID.
+1. **Route-scoped pools and storage**: pools belong to the exact resolved route ID. A custom
+   `providers.foo` block keys its `cred_store` entry by route ID `"foo"`, separate from `"openai"`,
+   `"codex"`, and every other custom route ID even if `base_url`, `api`, or `api_key_env` match.
+   Header injection is an auth-source callback: `Authorization: Bearer <token>` plus
+   `chatgpt-account-id` = raw workspace `account_id` on Codex OAuth, and `x-api-key` with
+   `anthropic-version` on Messages wire (or `Authorization: Bearer` otherwise) on key and store
+   pools. Model, endpoint, dialect, and body stay untouched across credential switches.
+2. **Generic pool engine + auth-source adapters**: `src/providers/account_pool.c` owns canonical
+   pool key encode/decode (`pool_key_encode`/`pool_key_decode`), target resolution
+   (`pool_target_resolve`: exact pool key -> unique label -> unique raw id with ambiguity result),
+   pin and binding state (`pool_state` with `pin_key`/`pin_explicit`, `pool_state_bind`/
+   `pool_state_unpin`), RR turn stepping (`pool_rr_turn_step`), bounded `quota_exhausted` failover
+   stepping (`pool_quota_failover_step`), exact-match classifier profiles and typed allow-lists
+   (`pool_classifier_find`/`pool_classifier_match` and `pool_allowlist_quota_match`), and the
+   rotation notice FIFO. Adapters wrap this engine behind `http_auth_source` / `http_auth_ops`:
+   `codex_auth_source` in `codex_auth.c` (holding `session->sel`) and `key_pool_auth_source` and
+   `store_pool_auth_source` in `http_provider.c` (each holding `pool->st`), so every pool instance
+   has its own `pool_state` per resolved route.
+3. **`pool_vendor_ops` descriptors and adapter wiring**: `struct pool_vendor_ops` (declared in
+   `src/providers/account_pool.h`) carries a `name`, a `capabilities` bitmask (`POOL_CAP_STORE`,
+   `POOL_CAP_ENV`, `POOL_CAP_LOGIN`, `POOL_CAP_REMOVE`, `POOL_CAP_REVOKE`,
+   `POOL_CAP_QUOTA_FAILOVER`), JSON row callbacks (`key_of_json`, `label_of_json`, `id_of_json`,
+   `is_enabled`, `credential_headers`), and `login_add`, `remove_revoke`, and `classify_quota`
+   callbacks. Descriptors are selected and wired by account-command and provider code rather than
+   referenced from `struct provider_def`: `http_provider_new` attaches the auth-source adapter
+   (`codex_auth_source`, `key_pool_auth_source`, or `store_pool_auth_source`) on the route's
+   `http_provider`, and `resolve_accounts_route` in `src/commands/accounts.c` maps each live route
+   to `ACCOUNTS_POOL_CODEX`, `ACCOUNTS_POOL_ENV`, `ACCOUNTS_POOL_STORE`, or `ACCOUNTS_POOL_NONE` and
+   assigns `CODEX_VENDOR_OPS` (`login_add = codex_vendor_login_add` calling `codex_login_run`) or
+   `STORE_VENDOR_OPS` (`POOL_CAP_STORE | POOL_CAP_REMOVE`, `login_add = NULL`). `/accounts add`
+   invokes OAuth login only through `CODEX_VENDOR_OPS.login_add`. `ACCOUNTS_POOL_ENV` routes print
+   `api_key_pool_env` configuration guidance naming the route and
+   `providers.<id>.api_key_pool_env` and leave `auth.json` unmodified on add. `ACCOUNTS_POOL_STORE`
+   routes (routes with `accounts.storage = "cred_store"`) print store-specific guidance naming the
+   route and its `cred_store` account entries in `auth.json` via exact notes
+   `<route> uses a cred_store account pool (auth.json is not modified)` and
+   `to add: add an account entry to the cred_store "<route>" accounts array in auth.json, then restart hax`,
+   never telling the user to configure `api_key_pool_env`, and likewise leave `auth.json`
+   unmodified on add.
+4. **Custom `providers.<id>` routes (data-only defs have no C pointers)**: declarative pool config
+   is registered in `PROVIDER_FIELDS` under `providers.<id>.accounts.*`: pool source
+   (`api_key_pool_env` or `accounts.storage = "cred_store"` pool slots keyed by that exact route
+   ID), `accounts.strategy` override, and quota policy keys (`accounts.quota_failover` boolean,
+   `accounts.classifier` naming a compiled-in profile from `pool_classifier_find` — currently
+   `codex-workspace-usage` — and/or explicit typed allow-lists `accounts.quota_header` +
+   `accounts.quota_markers` and `accounts.quota_error_codes` — exact byte-match only, no regex or
+   eval). In `resolve_quota_policy`, a configured named `classifier` profile takes precedence over
+   custom allow-lists in `quota_policy_match` when both are set. Quota failover is enabled per route
+   only when `accounts.quota_failover=true` (invalid non-boolean values warn and count as false) and
+   a valid source (known profile, non-empty header + markers pair, or non-empty `error.code` list)
+   is present; an unrecognized `accounts.classifier` name warns and disables quota failover even
+   when allow-list keys are present, and `quota_failover=true` with no valid source warns and
+   disables quota failover. Custom routes use only their configured profile/allow-list
+   and never implicitly borrow Codex or OpenAI marker maps; RR and pin/unpin/list work whenever a
+   pool exists. Every switch stays strictly inside that route ID.
 
 ## Rotation strategy and cadence
 
@@ -217,6 +304,15 @@ non-exhausted successor — never a stale pre-pin or pre-switch cursor position.
 3. Codex OAuth 429 qualifies iff `status == 429 && died_midstream == 0` and header value is exactly
    an allow-listed marker below. Header is necessary and sufficient on 429: body codes never
    qualify alone and non-429 statuses never qualify with the header.
+
+   Key and store pool 429s instead qualify under their own `resolve_quota_policy` policy: on a
+   non-pinned account with `accounts.quota_failover=true` and a valid source, the named profile or
+   exact typed allow-list (`quota_header` marker values and/or JSON `error.code` strings via
+   `pool_allowlist_quota_match`) decides, and `ops->failover` switches via
+   `pool_quota_failover_step`. Bare 429s never qualify. When no account remains, key and store
+   pools surface the summary error
+   `<route_label>: all pool accounts are quota-exhausted or unavailable — retry later or run /accounts`
+   using that route's `route_label`.
 4. NEVER fail over on: 429 with missing/unknown header or `rate_limit_reached`,
    `rate_limit_exceeded`, or `slow_down` markers; generic or shared quota/billing codes
    (`insufficient_quota` on Codex OAuth, `quota_exceeded`, `usage_not_included`,
@@ -243,39 +339,41 @@ non-exhausted successor — never a stale pre-pin or pre-switch cursor position.
    Eligible quota 429 marks that credential `quota_exhausted` in memory only (never persisted),
    switches once to next enabled non-exhausted credential, rebuilds headers, and resends identical
    `request.body`. Later turns skip `quota_exhausted` marks (cleared on restart). Hard pin NEVER
-   switches on quota 429. With none left, stop with ONE summary error naming route `codex` and
-   stating all pool credentials are quota-exhausted/unavailable. Notice fires once; store default
-   `active_account_id` is never mutated by failover.
+   switches on quota 429. With none left on Codex OAuth, stop with ONE summary error naming route
+   `codex` and stating all pool credentials are quota-exhausted/unavailable (key/store pool summary
+   format above). Notice fires once; store default `active_account_id` is never mutated by failover.
 
 ## Provider route marker matrix
 
-Accepted `hax-hlj.1` baseline. Quota failover is fail-closed per route: routes not explicitly
-enabled below have NO quota failover and there is no generic fallback heuristic.
+Default quota failover matrix. Codex OAuth has its `.1` marker allow-list enabled; key and store
+pools are fail-closed by default and enable quota failover per route only with explicit
+`accounts.quota_failover=true` plus a valid classifier source, and there is no generic fallback
+heuristic.
 
-| Route | v1 quota failover | Eligible 429 allow-list | Explicitly NOT eligible | Notes |
+| Route | Default quota failover | Eligible 429 allow-list (when enabled) | Explicitly NOT eligible | Notes |
 | --- | --- | --- | --- | --- |
-| `codex` (ChatGPT OAuth) | ENABLED (subject to `.4` live check) | Header `x-codex-rate-limit-reached-type` = `workspace_owner_usage_limit_reached` or `workspace_member_usage_limit_reached` on HTTP 429 | `workspace_owner_credits_depleted`, `workspace_member_credits_depleted` (shared credits); `rate_limit_reached`, `rate_limit_exceeded`, `slow_down`; missing/unknown header; body-only `insufficient_quota`, `quota_exceeded`, `usage_not_included`, `credit_balance_exhausted`, `organization_*` or `project_*` codes; non-429 statuses | OAuth refresh only on 401/403 `recover` |
-| `openai` (API-key route) | DISABLED by default in v1 | Candidate only (not enabled): `api_key_spend_limit_exceeded` (per-key spend limit on HTTP 429) | `insufficient_quota`, `credit_balance_exhausted`, `organization_spend_limit_exceeded`, `project_spend_limit_exceeded`, `organization_usage_limit_exceeded`, Codex header markers, generic 429s | Key pools and explicit/RR selection MAY work; `api_key_spend_limit_exceeded` is NOT verified by Codex OAuth `.4` — enabling later needs its own separate live verification and explicit user approval |
-| Other built-in API-key routes (`anthropic`, `gemini`, `deepseek`, `openrouter`, `opencode-zen`, `opencode-go`, etc.) | DISABLED | None in v1 | All 429s, including org spend caps; OpenRouter key limit is HTTP 402 (`openrouter_key_limit`), not 429; OpenCode zen/go have no verified structured quota marker | Explicit or RR selection only |
-| Custom `providers.<id>` (`openai-compatible`, `anthropic-compatible`, config-defined blocks) | DISABLED | None; never borrow OpenAI or Anthropic maps | Every 429 regardless of body code or Codex header | May do opt-in RR per turn and explicit `/accounts` switching |
+| `codex` (ChatGPT OAuth) | ENABLED | Header `x-codex-rate-limit-reached-type` = `workspace_owner_usage_limit_reached` or `workspace_member_usage_limit_reached` on HTTP 429 | `workspace_owner_credits_depleted`, `workspace_member_credits_depleted` (shared credits); `rate_limit_reached`, `rate_limit_exceeded`, `slow_down`; missing/unknown header; body-only `insufficient_quota`, `quota_exceeded`, `usage_not_included`, `credit_balance_exhausted`, `organization_*` or `project_*` codes; non-429 statuses | OAuth refresh only on 401/403 `recover` |
+| `openai` (API-key route) | DISABLED by default | Candidate code available via explicit opt-in: `api_key_spend_limit_exceeded` (per-key spend limit on HTTP 429) in `accounts.quota_error_codes` | By default all 429s; when configured, codes outside the configured list such as `insufficient_quota`, `credit_balance_exhausted`, `organization_spend_limit_exceeded`, `project_spend_limit_exceeded`, `organization_usage_limit_exceeded`, and generic 429s | Key pools, explicit/RR selection, and opt-in `accounts.quota_failover` work per route config; Codex OAuth markers are never applied to key pools |
+| Other built-in API-key routes (`anthropic`, `gemini`, `deepseek`, `openrouter`, `opencode-zen`, `opencode-go`, etc.) | DISABLED by default | None by default; per-route `quota_header`/`quota_markers` or `quota_error_codes` if explicitly configured | All 429s unless a matching configured marker/code qualifies (OpenRouter key limit is HTTP 402 `openrouter_key_limit`, not 429) | Explicit, pin/unpin, and RR selection work when `api_key_pool_env` or `cred_store` pool is configured |
+| Custom `providers.<id>` (`openai-compatible`, `anthropic-compatible`, config-defined blocks) | DISABLED by default | None by default; own `accounts.classifier` (`codex-workspace-usage`) or own `quota_header`/`quota_markers`/`quota_error_codes` when `quota_failover=true` | Codes/headers not in its configured source; Codex/OpenAI maps are never borrowed implicitly | Supports opt-in RR per turn, explicit `/accounts` selection, pin/unpin, and opt-in quota failover on its own pool |
 | Local (`llamacpp`, `ollama`) and `mock` | N/A | None | N/A | No provider-account quota concept |
 
-Codex provenance and `.4` gate: the two allow-listed markers come from official Codex client
-source (openai/codex commit `102fc57e4ac485f7a669d3bc6a8994335c3fbe46`, `src/codex-rs` protocol
-`RateLimitReachedType` and `x-codex-rate-limit-reached-type` contract) — client-source evidence,
-not yet live-backend observation. They are the approved `.1` candidate allow-list, enabled in
-code for Codex OAuth behind the response-evidence seam and subject to live verification in `.4`:
-if `.4` shows either marker is shared across all users of a workspace rather than specific to the
-requesting credential/member scope, policy switches that marker off. Both are typed usage/spend-cap
-markers distinguished from shared credit depletion; attribution to this credential's response is
-via active Bearer token plus `chatgpt-account-id` of the synchronous request, and any future Codex
-marker variant stays disabled until proven credential/member-scoped and confirmed in `.4`.
+Codex provenance and marker policy: the two Codex allow-listed markers come from official Codex
+client source (openai/codex commit `102fc57e4ac485f7a669d3bc6a8994335c3fbe46`, `src/codex-rs`
+protocol `RateLimitReachedType` and `x-codex-rate-limit-reached-type` contract) — client-source
+provenance; this document records client-source provenance rather than claiming live-backend
+observation. They form the enabled Codex OAuth allow-list behind the response-evidence seam. If
+live evidence ever shows either marker is shared across all users of a workspace rather than
+specific to the requesting credential/member scope, policy switches that marker off (see the
+policy feedback rule in the companion test specification). Both are typed usage/spend-cap markers
+distinguished from shared credit depletion; attribution to this credential's response is via
+active Bearer token plus `chatgpt-account-id` of the synchronous request, and any new Codex marker
+variant stays disabled until proven credential/member-scoped.
 
 OpenAI API keys distinguish per-key spend limit from shared org/project/balance codes (and HTTP 402
-key/balance limits elsewhere): only a verified credential-scoped 429 qualifies. `.1` enables Codex
-OAuth markers now and keeps all other routes disabled in v1. Because `.4` is Codex OAuth only,
-`openai` `api_key_spend_limit_exceeded` (the single next candidate) requires its own separate live
-verification and explicit user approval before enablement.
+key/balance limits elsewhere): only credential-scoped configured 429 signals qualify. Codex OAuth
+markers apply only to Codex OAuth; `openai` and other key/store pools start with quota failover
+disabled and opt in per route through their own `accounts.*` quota settings.
 
 ## Pinning, resume, session metadata, and removal
 
@@ -286,8 +384,10 @@ Three states stay distinct:
    Never persisted across restart. `/accounts unpin` clears `pin_explicit` in memory.
 2. Preferred start (resumed session `account`): initial credential on resume with
    `pin_explicit = 0` — NOT a hard pin; session MAY fail over from it on eligible quota 429.
-3. Store default (`active_account_id`): fallback pool key when neither hard pin nor preferred
-   binding applies. Failover never changes it.
+3. Store default (`active_account_id`): on Codex OAuth and store-backed (`cred_store`) pools,
+   fallback pool key when neither hard pin nor preferred binding applies. Failover never changes
+   it; env-key pools select from their configured environment variable names and have no
+   `active_account_id` store default.
 
 Session metadata (v1) and D4:
 
@@ -357,9 +457,26 @@ Slash commands (extending `src/commands/accounts.c` and `src/slash.c`):
   current non-pinned row is `a@example.com (a) — active — current` (existing format at
   `accounts.c:54-64` plus ` — pinned` suffix). Empty pool keeps existing `/accounts add` hint.
   For static-key env pools label is `<env-name>` (env var name) without email suffix.
-- `/accounts add` (or `/login` / `/login codex`): Codex login merges by canonical pool key via
-  `cred_store_update` (`codex_accounts_entry_upsert` by composite key): a new `(email, account_id)`
-  is inserted without overwriting existing entries; re-login of an existing key refreshes tokens.
+- `/accounts add` (or `/login` / `/login codex` for OAuth): on `codex` (`CODEX_VENDOR_OPS` with
+  `login_add = codex_vendor_login_add`) it runs Codex OAuth login and merges by canonical pool key
+  via `cred_store_update` (`codex_accounts_entry_upsert` by composite key): a new
+  `(email, account_id)` is inserted without overwriting existing entries; re-login of an existing
+  key refreshes tokens. On non-Codex routes (`ACCOUNTS_POOL_ENV`, `ACCOUNTS_POOL_STORE`, or
+  `ACCOUNTS_POOL_NONE`), `/accounts add` dispatches per route in `accounts.c` without calling
+  `codex_login_run` or modifying `auth.json` on add:
+  - `ACCOUNTS_POOL_ENV` (environment-key pools) keeps its `api_key_pool_env` guidance: it names
+    that route and `providers.<id>.api_key_pool_env` (adding a new environment variable name to
+    the comma-separated list and restarting hax), and leaves `auth.json` untouched.
+  - `ACCOUNTS_POOL_STORE` (`accounts.storage = "cred_store"` store-backed pools) prints
+    store-specific guidance naming that route and its `cred_store` account entries in `auth.json`
+    with two `ui_note` lines (`<route>` = that route's ID):
+    `<route> uses a cred_store account pool (auth.json is not modified)` and
+    `to add: add an account entry to the cred_store "<route>" accounts array in auth.json, then restart hax`.
+    This guidance identifies the route's `cred_store` `accounts` array in `auth.json` and must
+    NOT mention `api_key_pool_env` or direct the user to configure an env-key pool. `/accounts add`
+    remains guidance-only on `ACCOUNTS_POOL_STORE`: it never writes or mutates `auth.json` itself.
+  - `ACCOUNTS_POOL_NONE` keeps its existing pool-less route guidance without running OAuth or
+    modifying `auth.json`.
 - `/accounts remove <account>`: removes only the named credential as above, confirming with
   `ui_note("removed codex account %s", label)` (`src/commands/accounts.c:149`). Confirmation uses
   `<label>` = email when known else `account_id` (existing label helper in `accounts.c`).
@@ -477,8 +594,10 @@ hooks changed cleanly with every caller updated in the same cutover.
      `enum codex_quota_verdict codex_classify_quota(const struct http_quota_evidence *evidence)`.
      Returns `CODEX_QUOTA_CREDENTIAL_ELIGIBLE` iff non-NULL `evidence` has `status == 429`,
      `died_midstream == 0`, and exact allow-listed `rate_limit_marker`.
-   - Static-key route table keyed by exact route provider ID has every row disabled in v1
-     (including `openai`); custom routes never read `openai` or `codex` rows.
+   - `codex_route_quota_failover_enabled` enables the Codex marker table for route `"codex"`.
+     Key and store pools instead use `resolve_quota_policy(prefix, route_id, ...)` scoped to each
+     route's own `accounts.quota_failover` and classifier/allow-list config; custom routes never
+     implicitly read Codex or OpenAI marker rows.
 4. Preferred vs hard pin seam (`src/provider.h`, `http_provider.h/.c`, `codex_auth.c`,
    `src/agent_core.h/.c`, callers):
    - Keep `provider_pin_account` / `http_auth_ops.pin_account` for explicit `/accounts pin`
@@ -516,11 +635,16 @@ hooks changed cleanly with every caller updated in the same cutover.
      `pool.count` credentials serve per pass, bounding `attempt--; continue;` in `stream_retry.c`.
    - Successful switch calls `adopt_pool_account` (in-memory `pool.active` and live `auth` only),
      sets `rotation_notice` once to `codex: switched to account <label>`, and leaves `account_pin`
-     untouched (D4). When none remains set exhaustion state so `error_message` returns the single
-     route `codex` exhaustion summary rather than one more raw 429 body. In-memory `quota_exhausted`
-     marks are per provider session and persist across turns until restart or explicit reload.
-7. Static-key pool seam: generic `http_auth_source` per `api_key_pool_env` rules in Route model
-   (constructed in `http_provider_new`, `ops->failover`/`recover` return 0 in v1).
+     untouched (D4). When none remains, it sets exhaustion state so `error_message` returns the
+     single summary error for route `codex` rather than one more raw 429 body. In-memory
+     `quota_exhausted` marks are per provider session and persist across turns until restart or
+     explicit reload.
+7. Key/store pool seams: `key_pool_auth_source` and `store_pool_auth_source` implement the
+   `api_key_pool_env` and `accounts.storage = "cred_store"` rules in Route model (constructed in
+   `http_provider_new` with their own `pool_state`). Both return 0 from `ops->recover` (static keys
+   and static store tokens never refresh), and both gate `ops->failover` on
+   `accounts.quota_failover` plus a valid classifier policy and no hard pin via
+   `pool_quota_failover_step`.
 8. Store/pool helpers: `codex_accounts.c` indexes/upserts/removes by pool key, adds
    `codex_accounts_resolve_target` and `codex_accounts_parse_command`; `codex_login.c` upserts
    composite and `codex_logout_run(void)` is active-only. Method, URL, model, `request.body`, and

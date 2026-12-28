@@ -602,9 +602,9 @@ static void store_accounts_unpin(struct agent_state *state, const struct account
 
 static void store_accounts_add(const struct accounts_route *route)
 {
-    ui_note("%s uses an api_key_pool_env key pool (auth.json is not modified)", route->route_id);
-    ui_note("to add: set a new env var, add its name to providers.%s.api_key_pool_env, and "
-            "restart hax",
+    ui_note("%s uses a cred_store account pool (auth.json is not modified)", route->route_id);
+    ui_note("to add: add an account entry to the cred_store \"%s\" accounts array in auth.json, "
+            "then restart hax",
             route->route_id);
 }
 

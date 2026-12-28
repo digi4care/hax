@@ -335,11 +335,11 @@ def test_store_pool_lifecycle_and_transactions() -> None:
             n_before_add = len(_post_requests(fv))
             lines, scr = _run(term, "/accounts add", "restart hax")
             _check(
-                "test-vendor uses an api_key_pool_env key pool (auth.json is not modified)" in lines
-                and "to add: set a new env var, add its name to "
-                "providers.test-vendor.api_key_pool_env, and restart hax"
+                "test-vendor uses a cred_store account pool (auth.json is not modified)" in lines
+                and 'to add: add an account entry to the cred_store "test-vendor" '
+                "accounts array in auth.json, then restart hax"
                 in lines,
-                "STORE add prints exact route-named api_key_pool_env guidance",
+                "STORE add prints exact route-named cred_store guidance",
                 lines,
             )
             _check(
@@ -665,9 +665,12 @@ def test_store_pool_lifecycle_and_transactions() -> None:
             _check(empty_expected in lines, "exact empty STORE pool list string", lines)
             term.wait_for("❯", timeout=5)
             # REPL still interactive after pool emptied.
-            lines, _ = _run(term, "/accounts add", "api_key_pool_env")
+            lines, _ = _run(term, "/accounts add", "restart hax")
             _check(
-                any("test-vendor" in line and "api_key_pool_env" in line for line in lines),
+                "test-vendor uses a cred_store account pool (auth.json is not modified)" in lines
+                and 'to add: add an account entry to the cred_store "test-vendor" '
+                "accounts array in auth.json, then restart hax"
+                in lines,
                 "STORE add still works after pool deleted",
                 lines,
             )

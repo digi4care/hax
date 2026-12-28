@@ -1,14 +1,65 @@
 # Provider-account rotation: offline test specification
 
-Status: v1 oracle for `hax-hlj.3` (closed; offline suites ran green on commit `c592f6a`), extended
-by `hax-hlj.11` after `hax-hlj.4` joint live testing exposed real bugs that the offline suite missed:
-`hax-hlj.8` (silent deletion of account `eaonflux` on first rejected token refresh plus stale hard
-pin producing `codex is not logged in — run /login` while two healthy pool members remained) and
-`hax-hlj.9` (`/accounts add` invoking `codex_login_run()` on every route and having ZERO e2e tests
-on any route). Beads `hax-hlj.10` adds pluggable multi-vendor pools. `hax-hlj.4` stays open and is
-dependency-blocked by `.10` and `.11`. QA authors and runs tests; Engineering writes production
-fixes; QA never weakens tests to pass. Checks listed below are specified oracles, not claims that
-they have already been run.
+Status: this file is the test specification and oracle set. It began as the v1 oracle for
+`hax-hlj.3` (closed; offline suites ran green on commit `c592f6a`), was hardened by `hax-hlj.8`
+(closed; non-destructive retention of pool accounts on refresh rejection and `needs_relogin`
+pin handling) and `hax-hlj.9` (closed; per-route `/accounts` dispatch so non-Codex routes never
+invoke `codex_login_run()`), and extended by `hax-hlj.10` (closed; reusable account pools
+instantiated independently per provider route) and `hax-hlj.11` (closed; lifecycle and
+pluggability hardening). `hax-hlj.4` (live validation) is also closed. QA authors and runs tests;
+Engineering writes production fixes; QA never weakens tests to pass. Checks listed below are
+specified oracles, not claims that they have all been run or re-run against the current tree.
+
+## Coverage overview
+
+These tests verify account pools on individual provider routes — shipped built-in providers (such
+as `codex`, `openai`, and `anthropic`) and custom JSON-defined `providers.<id>` routes. Every
+configured pool belongs to one resolved route and draws from its configured source: Codex OAuth
+`cred_store` accounts (with OAuth login and refresh), environment-named static keys in
+`api_key_pool_env`, or static token slots in `cred_store` via `accounts.storage = "cred_store"`.
+Pools are opt-in: non-Codex built-ins get a pool when configured with `api_key_pool_env` or
+`accounts.storage = "cred_store"`, and custom `providers.<id>` routes use `api_key_pool_env` or
+`accounts.storage = "cred_store"`. OAuth login and refresh are Codex-only; custom store pools hold
+static token slots. The shared engine in `src/providers/account_pool.c` is instantiated with a
+separate `pool_state` per adapter instance and per resolved route.
+
+Test layering is precise about where parameterization runs. `tests/providers/test_pool_model.c`
+parameterizes three adapter instantiations — Codex OAuth (`codex_auth`), custom env-key pool
+(`key_pool`), and custom store pool (`store_pool`) — driving one independent model against each
+adapter's route-local state. Built-in `openai` and `anthropic` key-pool scenarios and other route
+scenarios run in separate e2e tests (such as `tests/e2e/test_cross_vendor_pools.py`,
+`tests/e2e/test_pool_cross_layer.py`, and `tests/e2e/test_codex_pool_add_routing.py`), not as one
+identical scenario executed against every adapter.
+
+Within a route, coverage checks `accounts.strategy` precedence and validation: global default
+`failover` with per-route `providers.<id>.accounts.strategy` override. `failover` keeps the
+selected account until explicit user selection, preferred-resume rules, or eligible
+route-specific quota failover, and `round-robin` advances once per top-level user turn while
+holding that account across tool calls, model round-trips, and transport retries. Route-specific
+quota classifiers qualify only configured credential-scoped markers: on key and store pools quota
+failover requires explicit `accounts.quota_failover=true` plus a valid classifier source (named
+profile or typed allow-list), defaults to disabled (fail-closed), and is blocked by a hard pin.
+Suites also cover hard pinning, preferred resume bindings (D3/D4), non-destructive refresh and
+retention (`needs_relogin` instead of deletion), uncapped cardinality, and exact notices.
+
+Route and request invariance is asserted positively at each scenario's own scope, matching the
+implementation where endpoint and `request.body` are built once per `http_provider` stream call
+and headers are rebuilt per retry attempt: an account switch changes only credential-bound auth
+headers (`Authorization` and `chatgpt-account-id` on Codex OAuth, or `x-api-key` /
+`Authorization: Bearer` on key/store pools). The invariance checks vary by test:
+
+- Codex OAuth failover (Section 8 loopback and `tests/e2e/test_codex_failover.py`) asserts request
+  path/method/`base_url`, byte-for-byte request body, and session/dialect headers (`session-id` /
+  `x-client-request-id`, `OpenAI-Beta`, `originator`, `content-type`) unchanged while
+  `Authorization` (and `chatgpt-account-id` across workspaces) follow the serving account.
+- Built-in `openai` and `anthropic` key-pool e2e
+  (`test_builtin_openai_anthropic_pool_wire_headers_under_pin` in
+  `tests/e2e/test_cross_vendor_pools.py`) asserts request path, wire dialect, and model ID
+  unchanged across pin selection, with the expected auth header (`x-api-key` or `Authorization`)
+  carrying the selected key.
+- Custom key-pool round-robin and failover e2e (`tests/e2e/test_pool_cross_layer.py` and custom
+  route round-robin checks in `tests/e2e/test_cross_vendor_pools.py`) asserts request path and
+  model ID unchanged across round-robin turns and mid-turn quota failover.
 
 ## Test philosophy and layers
 
@@ -35,7 +86,8 @@ behavior at two levels. Layer ownership:
    UX and visible notice lines only (list labels/markers, pin/unpin/remove confirmations, switch
    vs mismatch vs `CODEX_ACCOUNT_CHANGED` visibility, `/usage` active label, `/logout` active-only
    and `--all` rejection). UI smoke only; never duplicates classifier matrices.
-6. Deferred live E2E (`.4`): real Codex OAuth backend, coordinated interactively with the user.
+6. Live E2E protocol (`hax-hlj.4`, closed): real Codex OAuth backend protocol record, coordinated
+   interactively with the user; listed oracles here are specifications, not execution claims.
 
 Rules:
 
@@ -113,20 +165,33 @@ Isolation rule for body-only codes: run each body code with matching `error.type
 mentioning quota as well as `error.code`; none qualifies without the exact allow-listed 429 header.
 Null `evidence` pointer also returns `CODEX_QUOTA_NOT_ELIGIBLE` (`NO`).
 
-### 2. Other-route map isolation (disabled by default)
+### 2. Other-route quota policy and map isolation (fail-closed by default)
 
-Layer 1 pure route-table lookup, keyed by exact resolved route provider ID (never by wire dialect).
-Assert lookup function returns disabled verdict for every non-`codex` route in v1.
+Two layers are asserted separately:
 
-| ID | Resolved route ID | Evidence | Expected quota failover |
-| --- | --- | --- | --- |
-| T-MP-01 | `openai` | 429, body `{"error":{"code":"api_key_spend_limit_exceeded"}}` | NO (candidate only; disabled in v1 — future enablement needs its own separate live verification and explicit user approval, not Codex OAuth `.4`) |
-| T-MP-02 | `openai` | 429, body codes `insufficient_quota`, `credit_balance_exhausted`, `organization_spend_limit_exceeded`, `project_spend_limit_exceeded`, `organization_usage_limit_exceeded` (each) | NO for every code |
-| T-MP-03 | `openai` | 429 + `H: workspace_owner_usage_limit_reached` | NO (Codex header never enables OpenAI route) |
-| T-MP-04 | custom `my-openai` (`providers.my-openai`, `openai-compatible` dialect) | 429 with body `api_key_spend_limit_exceeded` or `insufficient_quota`, or `H: workspace_owner_usage_limit_reached` (each) | NO — custom route never borrows OpenAI or Codex map |
-| T-MP-05 | custom `my-anthropic` (`anthropic-compatible` dialect) | 429 with body code `enforced_spend_limit_reached` or `rate_limit_error` | NO |
-| T-MP-06 | `anthropic`, `gemini`, `deepseek`, `openrouter`, `opencode-zen`, `opencode-go` (each) | 429 with generic quota/rate-limit codes; OpenRouter HTTP 402 `openrouter_key_limit` (each) | NO |
-| T-MP-07 | `llamacpp`, `ollama`, `mock` (each) | any status / error body | NO (N/A) |
+1. Pure Codex route-table lookup `codex_route_quota_failover_enabled(route_id)`, keyed by exact
+   resolved route provider ID (never by wire dialect): returns `1` for `"codex"` and `0` for every
+   non-`codex` route ID and `NULL` (`test_codex_auth.c` unit assertions).
+2. Key/store pool `ops->failover` policy (`resolve_quota_policy` + `quota_policy_match` +
+   `pool_quota_failover_step`): fail-closed by default (`accounts.quota_failover` unset or `false`,
+   or no valid classifier source -> policy `enabled = 0` and `ops->failover` returns `0`), while
+   explicit `accounts.quota_failover=true` plus a valid configured source (`accounts.classifier`
+   or typed allow-list) enables that route's configured matches. A custom route never implicitly
+   inherits Codex's marker table or another route's codes/classifier.
+
+| ID | Resolved route ID | Route config precondition | Evidence | Expected quota failover |
+| --- | --- | --- | --- | --- |
+| T-MP-01 | `openai` | Key pool with `accounts.quota_failover` unset (default) or `false` | 429, body `{"error":{"code":"api_key_spend_limit_exceeded"}}` | NO (`ops->failover` returns `0`; default fail-closed because `api_key_spend_limit_exceeded` is not configured). Pure route-table lookup `codex_route_quota_failover_enabled("openai")` also returns `0`. Opt-in counterpart: T-MP-08 (with `accounts.quota_failover=true` and `accounts.quota_error_codes="api_key_spend_limit_exceeded"` and no hard pin, YES — `ops->failover` returns `1`) |
+| T-MP-02 | `openai` | Key pool with `accounts.quota_failover` unset or `false` | 429, body codes `insufficient_quota`, `credit_balance_exhausted`, `organization_spend_limit_exceeded`, `project_spend_limit_exceeded`, `organization_usage_limit_exceeded` (each) | NO for every code (`ops->failover` returns `0` under default fail-closed config). Opt-in counterpart: with `accounts.quota_failover=true` and that exact code explicitly listed in this route's `accounts.quota_error_codes` (no hard pin), HTTP 429 with that code returns YES (`ops->failover` returns `1`); unlisted codes still return NO |
+| T-MP-03 | `openai` | Key pool with `accounts.quota_failover` unset/false and no explicit header/classifier opt-in for this marker | 429 + `H: workspace_owner_usage_limit_reached` (on Codex header name) | NO (header marker not configured for this route and never implicitly borrowed from Codex; `ops->failover` returns `0`). Opt-in counterpart: T-MP-09 (explicit `accounts.quota_header` + `accounts.quota_markers` allow-list with `quota_failover=true` and no hard pin -> YES on matching header marker) |
+| T-MP-04 | custom `my-openai` (`providers.my-openai`, `openai-compatible` dialect) | Custom key pool with `accounts.quota_failover` unset/false and no `classifier`, `quota_header`/`quota_markers`, or `quota_error_codes` configured | 429 with body `api_key_spend_limit_exceeded` or `insufficient_quota`, or `H: workspace_owner_usage_limit_reached` (each) | NO — custom route never implicitly borrows OpenAI or Codex markers/codes (`ops->failover` returns `0` for each). Opt-in counterpart: T-MP-11 (`my-openai` with its own `accounts.quota_failover=true` and `accounts.quota_error_codes` containing `api_key_spend_limit_exceeded` -> YES on that code while `other-openai` and `openai` stay NO) |
+| T-MP-05 | custom `my-anthropic` (`anthropic-compatible` dialect) | Custom key pool with `accounts.quota_failover` unset/false and no matching allow-list configured | 429 with body code `enforced_spend_limit_reached` or `rate_limit_error` | NO (`ops->failover` returns `0` by default). Opt-in counterpart: on `my-anthropic` with `accounts.quota_failover=true` and its own matching `accounts.quota_error_codes` (or `quota_header` + `quota_markers`) configured and no hard pin, 429 with that exact configured code/marker -> YES (`ops->failover` returns `1`); unconfigured codes still return NO |
+| T-MP-06 | `anthropic`, `gemini`, `deepseek`, `openrouter`, `opencode-zen`, `opencode-go` (each) | Each route's key pool configured with `accounts.quota_failover` unset/false | 429 with generic quota/rate-limit codes; OpenRouter HTTP 402 `openrouter_key_limit` (each) | NO (`ops->failover` returns `0` by default; pool quota match also requires `status == 429` and `!died_midstream`, so HTTP 402 never qualifies). Opt-in counterpart: on a route's key pool with `accounts.quota_failover=true` plus matching `accounts.quota_error_codes` or `quota_header` + `quota_markers` and no hard pin, HTTP 429 matching that source -> YES (`1`); HTTP 402 `openrouter_key_limit` remains NO (`0`) even when its code is listed because status != 429 |
+| T-MP-07 | `llamacpp`, `ollama`, `mock` (each) | Local/mock routes with no pool configured (or `accounts.quota_failover` unset/false) | any status / error body | NO (N/A — local/mock routes have no provider quota pool and no opt-in provider quota failover) |
+| T-MP-08 | `openai` | Key pool with `accounts.quota_failover=true` and `accounts.quota_error_codes="api_key_spend_limit_exceeded"`, no hard pin; control without `quota_failover=true` | 429 `{"error":{"code":"api_key_spend_limit_exceeded"}}` vs 429 unlisted `insufficient_quota` | Configured code with opt-in + no pin: YES — `ops->failover` returns `1`, switches once to next non-exhausted key, leaves other routes untouched. Unlisted code or control lacking `quota_failover=true`: NO (`0`) |
+| T-MP-09 | `openai` | Key pool with `accounts.quota_failover=true` and explicit `accounts.quota_header` + `accounts.quota_markers` allow-list (e.g. header `x-codex-rate-limit-reached-type`, marker `workspace_owner_usage_limit_reached`), no hard pin; control with unknown `accounts.classifier` name set alongside it | 429 with matching configured header marker vs 429 with unlisted/missing header marker | Without the unknown-classifier control, matching marker: YES (`ops->failover` returns `1`, switches once). Unlisted/missing marker: NO (`0`). With unknown `accounts.classifier` name present: NO (`0` — unknown profile disables quota failover and warns) |
+| T-MP-10 | `openai` env-key pool and a custom `accounts.storage="cred_store"` store pool, each with `quota_failover=true` and a valid matching code/marker source | Hard pin set (`/accounts pin` on pool member) vs after `/accounts unpin` on a fresh non-exhausted candidate | Eligible configured 429 evidence on both runs | Hard pin set: NO (`ops->failover` returns `0`, serving account unchanged, no switch notice). After unpin control: YES (`ops->failover` returns `1`, switches in-memory only; `cred_store` `active_account_id` default is not mutated by failover) |
+| T-MP-11 | Custom `my-openai` vs custom `other-openai` (same `base_url` and `api_key_env`, distinct route IDs) and `openai` | `my-openai` has `accounts.quota_failover=true` and `quota_error_codes` containing `api_key_spend_limit_exceeded`; `other-openai` and `openai` have `quota_failover` unset/false | Same 429 `api_key_spend_limit_exceeded` evidence sent independently to each route's pool | Only `my-openai` switches on its own explicit config (YES); `other-openai` and `openai` return NO (`0`) — no implicit inheritance between custom routes or from another route's classifier |
 
 ### 2b. Static-key pool mechanism (`api_key_pool_env`)
 
@@ -179,7 +244,7 @@ Layer 3 (pool/auth source cursor math and strategy resolution) + Layer 1 config 
 | T-RR-01 | Pool configured, neither global nor provider `accounts.strategy` set | Resolved strategy is `failover`. Repeated subrequests and turn boundaries do not cycle credentials in absence of an eligible quota 429. |
 | T-RR-02 | Global `accounts.strategy = "round-robin"`; provider key unset (`config_json_node` returns NULL) | Route resolves `round-robin`. Also set env `HAX_ACCOUNTS_STRATEGY=round-robin` with config value unset and confirm global env tier applies. |
 | T-RR-03 | Global `accounts.strategy = "round-robin"`, `providers.codex.accounts.strategy = "failover"`, `providers.other.accounts.strategy = "round-robin"` (resolved on `other` pool route) | `codex` route resolves `failover` (provider override wins); `other` route resolves `round-robin`. Each lookup is scoped to its own resolved `providers.<id>` block and never mutates global default. |
-| T-RR-04 | Two-route isolation in one process: `opencode-zen` and `opencode-go` pools both with `round-robin` and two keys each, sharing `OPENCODE_API_KEY` env base | Separate `accounts` pools per route provider ID, separate store `active_account_id` values, independent RR cursors and failover marks. Advancing or failing over on `opencode-zen` never moves `opencode-go` cursor or active credential, and `base_url` stays `https://opencode.ai/zen/v1` vs `https://opencode.ai/zen/go/v1` respectively. |
+| T-RR-04 | Two-route isolation in one process: `opencode-zen` and `opencode-go` pools both with `round-robin` and two keys each, sharing `OPENCODE_API_KEY` env base | Separate route-local selection state per route provider ID (in-memory selection for env-key pools; `cred_store` membership and `active_account_id` only on Codex/store-backed pools), independent RR cursors and failover marks. Advancing or failing over on `opencode-zen` never moves `opencode-go` cursor or active credential, and `base_url` stays `https://opencode.ai/zen/v1` vs `https://opencode.ai/zen/go/v1` respectively. |
 | T-RR-05 | Explicitly set invalid strings: `accounts.strategy = "random"` and `providers.codex.accounts.strategy = "failover-now"` or `""` (explicit empty string) | Resolution fails validation with a clear error containing offending key name, bad value, and both allowed values `failover` and `round-robin`. Unset (`config_json_node` NULL) is the ONLY case falling back (provider unset -> global -> default `failover`). Never silently coerces `""` to failover. |
 | T-RR-06 | `round-robin` on pool [A, B, C]; turn 1 runs 3 tool round-trips and 4 model requests including one same-account 500 transport retry | `begin_user_turn` invoked once for turn 1; every model request and retry of turn 1 uses ONE credential (A, cursor start). Same-account 500 transport retry hits A and never advances RR cursor. |
 | T-RR-07 | User turns 2 and 3, plus an internal continuation call with `params->continued != 0` | Turn 2 uses B on every request, turn 3 uses C. `agent_loop_run` calls `provider_begin_user_turn` 0 times when `params->continued != 0` and exactly 1 time when `params->continued == 0`. |
@@ -244,8 +309,9 @@ Assert on every failover attempt:
   not account), `OpenAI-Beta`, `originator`, `content-type`, and static dialect headers.
 - In-process route identity before and after failover: `provider` pointer, `provider->id`
   (`"codex"` or the route's `providers.<id>` id), configured `base_url` string, and
-  `provider->model` are unchanged. A quota 429 on a custom pool `providers.p1` (disabled marker
-  map) never contacts `openai`'s `base_url` or resolves another `providers.<id>` block.
+  `provider->model` are unchanged. A quota 429 on a custom pool `providers.p1` (default-off
+  quota policy without route opt-in) never contacts `openai`'s `base_url` or resolves another
+  `providers.<id>` block.
 
 ## Mapping to test files and HAX test runner
 
@@ -269,7 +335,12 @@ conditional NEW; verify `tests/meson.build` before adding any new entry.
 | `tests/test_session.c` | `session` | Session format v1 nullable `account` round-trip for composite pool keys, legacy bare `account_id`, and NULL (T-RS-10). |
 | `tests/test_agent_core.c` | `agent_core` | `agent_session_prepare_resumed` calls `provider_set_preferred_account` (recorded on fake `struct provider` vtable) and NEVER `provider_pin_account`; `OK` and `MISSING` return `0` and run `session_log_resume` + staged meta with `provider_account_id(provider)`; `UNAVAILABLE` returns `-1` before `session_log_resume`; fake provider changing its live account without changing `provider_account_id()` leaves staged meta at original binding (D4); update existing non-pool mock calls for `int` return. |
 | `tests/test_agent_loop.c` | `agent_loop` | `begin_user_turn` called exactly once per `agent_loop_run` when `params->continued == 0`, 0 times when `params->continued != 0`, and never between tool round-trips inside one turn (T-RR-06/07 hook half). |
-| `tests/providers/test_pool_quota.c` (conditional NEW — ONLY if Engineering puts the generic route marker table in a new module; register in `test_sources` in `tests/meson.build`) | `providers/pool_quota` | Route map isolation table T-MP-01..07 at Layer 1. If route table lives in `http_provider.c` or `codex_accounts.c`, place T-MP-01..07 in `test_http_provider.c` or `test_codex_accounts.c` respectively instead — do not add a parallel target. |
+| `tests/providers/test_codex_auth.c` (existing) and `tests/providers/test_http_provider.c` | `providers/codex_auth` and `providers/http_provider` | T-MP-01..07 route-table isolation assertions (`codex_route_quota_failover_enabled` for non-Codex IDs in `test_codex_auth.c`) and Section 2 default-off `resolve_quota_policy`/`ops->failover` assertions in `test_http_provider.c`, plus T-MP-08..11 opt-in code/marker matches, unknown-classifier fail-closed control, hard-pin blocking, and custom route isolation in `test_http_provider.c` (pool state-machine opt-in cases also run in `test_pool_model.c`). |
+| `tests/providers/test_pool_model.c` (shipped in `tests/meson.build`) | `providers/pool_model` | Parameterized model-based state machine and contract suite (`ADAPTER_CODEX`, `ADAPTER_KEY_POOL`, `ADAPTER_STORE_POOL`) driving one independent model against `codex_auth`, custom `key_pool`, and custom `store_pool` via public `http_auth_ops` vtables (T-PLG-01/02/03 families: pins, preferred bindings, RR turns, bounded failover with opt-in `codex-workspace-usage` classifier, hard-pin non-rotation, notice once-only semantics, non-mutation of store default by failover). |
+| `tests/e2e/test_cross_vendor_pools.py` (shipped e2e target) | `e2e/cross_vendor_pools` | Separate per-route e2e scenarios for built-in `openai` and `anthropic` key pools via TLS+CONNECT proxy (including `test_builtin_openai_anthropic_pool_wire_headers_under_pin`: path, dialect, and model unchanged across pin switch) and custom route pools, plus cross-route pool isolation. Owns the custom store lifecycle `/accounts add` guidance E2E in `test_store_pool_lifecycle_and_transactions` at the initial add case and the after-empty-pool case (asserting the exact route-named two-line `cred_store`/`auth.json` guidance for `test-vendor` and never running OAuth). |
+| `tests/e2e/test_pool_cross_layer.py` (shipped e2e target) | `e2e/pool_cross_layer` | Separate custom `api_key_pool_env` round-robin and failover e2e checks asserting request path and model ID unchanged across rotation turns and quota failover switches. |
+| `tests/commands/test_accounts.c` (existing) | `commands/accounts` | T-PLG-04 unit-level `/accounts add` output-string assertions: `ACCOUNTS_POOL_STORE` checks the exact route-specific two-line `cred_store`/`auth.json` guidance string for `storepool` (which excludes `api_key_pool_env`), and `ACCOUNTS_POOL_ENV` checks the exact `api_key_pool_env` guidance string for `envpool`. |
+| `tests/e2e/test_codex_pool_add_routing.py` (shipped e2e target) | `e2e/codex_pool_add_routing` | R5 / T-ADD-01 real `FakeCodex` OAuth login 1 -> 2 -> 3, single remove -> 2, and restart persistence on scratch `XDG_STATE_HOME`; R6 non-Codex `/accounts add` and verb scenarios on `api_key_pool_env` env-key pools (`openai`, `anthropic`, custom `fakevendor`) and pool-less routes (never running Codex OAuth on non-Codex routes); does not cover custom `cred_store` store-pool guidance. |
 | `tests/e2e/fake_codex.py` (fixture helper, not a test file) | (used by `e2e/*`) | Keep `seed_codex_pool` and `jwt_for`. Change bare 429 mode into non-rotating fixture; add modes/cases returning 429 with `x-codex-rate-limit-reached-type` = `workspace_owner_usage_limit_reached` and `workspace_member_usage_limit_reached`, and 429 `workspace_owner_credits_depleted`; per-account scripted response map so A fails and B/C succeed deterministically. Record every POST's `authorization`, `chatgpt-account-id`, path, and raw JSON body, and count token-refresh requests separately from model POSTs. |
 | `tests/e2e/test_codex_failover.py` | `e2e/codex_failover` | Rewrite `test_failover_recovers_on_next_account` to marker 429: direct A -> B switch, `refresh_count == 0` before switch, one switch notice, `chatgpt-account-id` == B's raw workspace id, same path/model/body (route invariance check here). Add `test_bare_429_does_not_failover` and credits-depleted non-rotation test. Rewrite `test_resumed_session_keeps_account_on_retryable_failure` into `test_resumed_session_preferred_fails_over_on_quota_marker` with D4 session-file `account` check. Add ONE pool-exhaustion e2e (pool of 3, <=3 model attempts, one summary error, store `active_account_id` unchanged). Keep `test_usage_labels_codex_account` and `test_usage_falls_back_to_account_id`. |
 | `tests/e2e/test_repl_accounts_codex.py` | `e2e/repl_accounts_codex` | Extend tmux smoke for `unpin`, ` — pinned` marker, pool-key list identity, and `/logout --all` rejection leaving REPL at prompt and store intact (T-CM-02, Layer 5 half of T-CM-05). Update existing pin smoke to use marker 429 mode so pin non-rotation is proven against an eligible failover trigger. |
@@ -301,7 +372,8 @@ maps it to concrete tests above (no invented criterion IDs).
 2. DIRECT failover on provider-classified credential-specific quota-exhaustion 429 without
    same-account refresh first; no rotation on unknown/rate-limit/shared limits, 401/403, status 0,
    408, 5xx, invalid requests, or mid-stream failure
-   -> T-CL-01..17, T-MP-01..07 (pure Layer 1), T-FO-03/04 (Layer 3), and Layer 4 marker vs bare-429
+   -> T-CL-01..17, T-MP-01..07 (default-off isolation and route-table lookup), T-MP-08..11 (explicit
+   per-route opt-in and hard-pin controls, Layer 1/3), T-FO-03/04 (Layer 3), and Layer 4 marker vs bare-429
    and credits-depleted tests in `tests/e2e/test_codex_failover.py` (asserted once per level).
 3. Failover default inside an explicitly configured pool; round-robin opt-in, ONE credential per
    top-level user turn retained across all tool/provider subrequests; global + per-provider strategy
@@ -368,18 +440,19 @@ pass against scripted fake endpoints in a scratch `XDG_STATE_HOME` via `scripts/
 - Non-Codex built-in pools (e.g. `anthropic` Messages wire with `x-api-key`, `openai`) and custom
   `providers.<id>` pools are driven by equivalent loopback HTTP fakes (existing e2e fake server
   helpers or `tests/loopback.h` — reuse sibling fixtures first, never duplicate). They assert
-  dialect-correct headers and bodies per route while proving pool state, pin, RR, failover, and
-  `accounts_command` dispatch use the exact same generic pool engine.
-- `T-ADD-01` (`/accounts add` 1 -> 2 -> 3 -> restart) runs against `FakeCodex` and against the
-  non-Codex fake routes first. Live tmux login against real OpenAI OAuth is explicitly NOT part of
-  `.11` acceptance; live `.4` resumes only after `.8`, `.9`, `.10`, and `.11` are closed and green
-  offline, and only under the strict live `.4` protocol below.
+  dialect-correct headers and bodies per route while proving pool state, pin, RR, failover,
+  and `accounts_command` dispatch use the same shared pool engine in
+  `src/providers/account_pool.c`.
+- `T-ADD-01` (`/accounts add` 1 -> 2 -> 3 -> restart) runs against `FakeCodex` first, alongside
+  non-Codex fake routes for env/store pool UX. Live tmux login against real OpenAI OAuth is outside
+  `.11` offline acceptance; live-account checks follow only the strict `.4` protocol below
+  (`hax-hlj.4`, `.8`, `.9`, `.10`, and `.11` are all closed).
 
 ## Pool lifecycle and pluggability hardening gates (`hax-hlj.11`)
 
-These gates close the specific blind spots that let `hax-hlj.8` and `hax-hlj.9` pass `.3` green.
-They are owned by QA and block `hax-hlj.4` live resumption (plus the pluggable adapter suite blocks
-on `.10`).
+These gates specify the regression coverage for the blind spots closed by `hax-hlj.8` and
+`hax-hlj.9` and for the per-route pools shipped in `hax-hlj.10` (all closed). They are owned by QA
+and remain the offline mock-first gate before any live-account testing.
 
 ### Mandatory shared invariant check (`assert_pool_invariants`) after EVERY step
 
@@ -409,20 +482,26 @@ Real loopback token HTTP server via `tests/loopback.h` (never linker symbol over
 | T-RTX-06 | Pre-seed store with account B rotated (`entry_refresh` = `rt-new`); in-memory session holds stale `rt-old` | Token POST body carries `rt-new` (locked store `entry_refresh`), NEVER stale `rt-old` — proves stale session memory cannot trigger `refresh_token_reused` self-eviction |
 | T-RTX-07 | Two real child processes share scratch `XDG_STATE_HOME` and refresh account A concurrently | Under `flock` at most one token POST spends `rt-1`; second process adopts rotated entry from store without another POST or any pool loss; all 3 accounts survive |
 
-### Cross-vendor pluggable contract suite (`hax-hlj.10`) and `/accounts add` routing (`.9`)
+### Account-pools-per-route contract suite (`hax-hlj.10`) and `/accounts add` routing (`.9`)
 
-One parameterized scenario table in C (`tests/providers/test_http_provider.c` or dedicated
-`test_pool_engine.c` registered in `tests/meson.build` next to `http_provider` sources — one target,
-not duplicates) runs against at least: (a) `codex` OAuth adapter, (b) `openai` and `anthropic`
-static-key adapters, and (c) custom `providers.test-vendor` route (both `api_key_pool_env` and
-store-backed pool where `.10` enables it).
+Shared model-based contract scenarios run once in C in `tests/providers/test_pool_model.c`
+(registered in `tests/meson.build` as `providers/pool_model`), parameterized over three adapter
+instantiations: (a) the `codex` OAuth adapter (`codex_auth`), (b) a custom `api_key_pool_env`
+env-key pool (`key_pool`), and (c) a custom `accounts.storage = "cred_store"` store-backed pool
+(`store_pool`). Each instantiation is a separate resolved route with its own pool instance and
+`pool_state` owning that route's accounts and rotation state; parameterization proves the shared
+pool engine obeys the common state-machine contract across all three adapters, modulo explicit
+adapter capabilities such as label format and store/OAuth row semantics. Built-in `openai` and
+`anthropic` static-key scenarios and additional route-isolation cases run in separate e2e tests
+(`tests/e2e/test_cross_vendor_pools.py`, `tests/e2e/test_pool_cross_layer.py`, and
+`tests/e2e/test_codex_pool_add_routing.py`) rather than inside that parameterized C loop.
 
 | ID | Scenario | Expected |
 | --- | --- | --- |
 | T-PLG-01 | `pin` -> `unpin` -> preferred `set_preferred` -> eligible quota failover (for classifier-enabled instantiation) -> resume round-trip | Identical pin/preferred/D3/D4 and bounded-pass behavior across every instantiation, modulo adapter label format |
 | T-PLG-02 | Custom route `test-vendor` with NO `classify_quota` profile or `quota_failover` unset/false receives 429 carrying Codex `x-codex-rate-limit-reached-type` header OR OpenAI `api_key_spend_limit_exceeded` body code | NO failover (custom route never inherits another vendor's map; fail-closed without explicit config) |
 | T-PLG-03 | Custom route `foo` and built-in `openai` (or custom `bar` sharing `foo`'s `base_url`) have separate pools | Pool keys, `cred_store` entry key (route ID), RR cursor, and `quota_exhausted` marks are fully disjoint |
-| T-PLG-04 | `accounts_command("add")` on non-Codex routes (`anthropic` key pool, custom `test-vendor` without login hook, and custom route with login hook) vs on `codex` | Never invokes `codex_login_run` or prints a Codex OAuth URL on non-Codex routes: key-only route prints `api_key_pool_env` config guidance; custom hook runs its own add; `codex` keeps its own login |
+| T-PLG-04 | `accounts_command("add")` on non-Codex routes (`anthropic` key pool and custom `test-vendor` `api_key_pool_env` pool as `ACCOUNTS_POOL_ENV`; custom `test-store` route with `accounts.storage="cred_store"` as `ACCOUNTS_POOL_STORE`; and pool-less route) vs on `codex` | Never invokes `codex_login_run` or prints a Codex OAuth URL on non-Codex routes, and `auth.json` stays byte-identical on add (OAuth `login_add` exists only on `CODEX_VENDOR_OPS`). `ACCOUNTS_POOL_ENV` output keeps `api_key_pool_env` guidance naming the route and `providers.<id>.api_key_pool_env` (unchanged). For `<route>` = `test-store`, `ACCOUNTS_POOL_STORE` output contains the exact lines `test-store uses a cred_store account pool (auth.json is not modified)` and `to add: add an account entry to the cred_store "test-store" accounts array in auth.json, then restart hax` (equivalently `<route> uses a cred_store account pool (auth.json is not modified)` and `to add: add an account entry to the cred_store "<route>" accounts array in auth.json, then restart hax` with `<route>` substituted), and its output excludes `api_key_pool_env`. `codex` keeps its own OAuth login |
 | T-ADD-01 | tmux e2e (`tests/e2e/`, scripted fake login/add fixture — no browser): `/accounts add` three times to N=1, N=2, N=3 | After each add: `assert_pool_invariants` holds (`/accounts list` shows 1, 2, then 3 rows; store has 1, 2, then 3). Then explicit `remove` -> N-1 rows; binary killed and restarted on same scratch `XDG_STATE_HOME` -> exact surviving pool keys persist |
 | T-ADD-02 | Binary restart after (a) add x3, (b) `/accounts pin`, (c) failover switch, (d) OAuth refresh success and (e) `needs_relogin` outcome | Pool key set unchanged across restart in all five cases; store default untouched by failover; session resume honors D4 original `account` binding |
 
@@ -523,9 +602,10 @@ against unknown unknowns.
 #### B. Static-key pool vtable (`src/providers/http_provider.c`, all `key_pool_*`)
 
 Each function below must have unit tests directly on the `http_auth_ops` vtable AND (for the subset
-observable only through HTTP) loopback/parameterized cross-vendor tests. Also note: `key_pool`
-duplicates pool state fields (`current`, `rr_cursor`, `rr_started`, `pin_env`, `preferred_env`)
-separately from `codex_auth.c` — tests must catch divergence until `.10` unifies them.
+observable only through HTTP) loopback/parameterized per-route tests. `key_pool` and `store_pool`
+keep adapter-local index/label fields alongside their `pool_state st` in `http_provider.c`, and
+`codex_auth` holds its own `pool_state` (`session->sel`); the parameterized `test_pool_model.c`
+suite checks all three adapters against the shared model through their public vtables.
 
 | Function (line) | Happy paths | Bad / edge paths | Test oracle IDs |
 | --- | --- | --- | --- |
@@ -535,7 +615,7 @@ separately from `codex_auth.c` — tests must catch divergence until `.10` unifi
 | `key_pool_prepare` (`:471`) | Returns `0` and sets `current` to pinned or initial non-empty env index | All env vars unset -> returns `-1`; pinned env unset -> returns `-1` (hard pin must NOT silently fall back to another key! verify current `:478-480` behavior: `pin_env` branch checks `pool->pin_env` index and `key_pool_env_value(pool, pool->current)` — if pinned env becomes unset after pin, `:479` `pool->current == SIZE_MAX` is false so it checks `key_pool_env_value` and fails `-1` — verify exact branch with test!) | `T-KP-PREP-*` |
 | `key_pool_headers` (`:484-507`) | Correct `Authorization: Bearer <key>` for OpenAI-like scheme; correct `x-api-key: <key>` for `messages_scheme` (Anthropic) and preserved `anthropic-version` header; `session_id` handling | Unset current env mid-session -> falls back via `key_pool_initial_index`; pinned env unset -> must not emit `Bearer (null)` or crash; verify NO other vendor key leaks into headers (custom route must not inherit `OPENAI_API_KEY` per `docs/providers.md:311`) | `T-KP-HDR-*` + loopback `T-LB-KP-*` |
 | `key_pool_recover` (`:509`) | Always returns `0` (static keys never refresh) | Returns `0` on 401, 403, 429, 500 — assert `*retried` not incremented / `recover` never retries refresh | `T-KP-REC-*` |
-| `key_pool_failover` (`:518`) | v1 policy: always returns `0` for every marker including Codex `workspace_owner_usage_limit_reached` | `.10` target (only after explicit route `classify_quota` + opt-in config added): test enabled profile failovers and non-enabled profiles still return `0` (never borrow Codex map on `openai` or custom route). Keep v1 behavior tests separate from `.10` opt-in tests | `T-KP-FO-*`, `T-PLG-02` |
+| `key_pool_failover` | Default (`accounts.quota_failover` unset/false): always returns `0` for every marker including Codex `workspace_owner_usage_limit_reached` (preserving `T-KP-02` default-off oracle). With `accounts.quota_failover=true` plus a valid classifier source and no hard pin: returns `1` and switches on an eligible configured marker/code match | Non-matching markers/codes, bare 429, missing classifier source, unknown `accounts.classifier`, `quota_failover=false`, or hard pin all return `0` (never borrow Codex or OpenAI map on an unconfigured route). Default-off and opt-in-on cases assert their respective expected return values separately | `T-KP-FO-*`, `T-PLG-02` |
 | `key_pool_missing_reason` / `key_pool_unavailable_message` (`:457,:528`) | Message explains why pool unavailable | All env names unset -> message names missing env var NAMES (e.g. `MISSING_A`) and NEVER prints any env secret value; partially set pool still works; verify exact `"no API key available for account pool (%s)"` format and non-codex surface in `http_provider` request error (`http_provider.c:767`) — must NOT say `codex is not logged in` on an `openai`/`anthropic` pool! | `T-KP-DIAG-*` |
 | `key_pool_account_id` (`:537`) | Returns current env-name pool key | All unset / `current == SIZE_MAX` -> returns NULL safely (`:539` checks `pool->current < pool->count`); under pin returns pinned env name | `T-KP-ID-*` |
 | `key_pool_pin_account` / `key_pool_is_hard_pinned` (`:543,:560`) | `pin(env)` sets `pin_env` + `current`, `is_hard_pinned=1`; `pin(NULL)` unpins | Unknown env name returns `-1` AND leaves prior pin intact (atomic rejection — never half-clears existing pin on invalid pin!); NULL unpin returns `0`; pin when pool already pinned replaces pin cleanly | `T-KP-PIN-*` |
@@ -579,27 +659,36 @@ separately from `codex_auth.c` — tests must catch divergence until `.10` unifi
 | `retry_should_attempt` & `TERMINAL_429_CODES` (`src/transport/retry.c:16-47`) | Terminal 429 codes stop transport retries via case-insensitive `strcasecmp` | Eligible Codex marker 429 has `failover` handle switch BEFORE `retry_should_attempt` when failover succeeds; when hard-pinned (failover returns 0) and header marker is `workspace_owner_usage_limit_reached` (header marker is NOT a body `TERMINAL_429_CODE` — pin exact transport retry behavior so it neither loops forever nor fails over): assert bounded attempts (`<= max_attempts`) on pinned account ONLY, zero switch notices, error returned | C unit (`test_retry.c` / existing file — locate owning test file first) + loopback |
 | `http_provider` stream wiring (`stream_auth_recover`, `stream_auth_failover` at `:355-370`, headers per retry) | `request.failover` only attached when `provider->auth.ops->failover` non-NULL (`http_provider.c:842-843`); `begin_user_turn` attached only when hook non-NULL (`:1489-1490`); on request error `key_pool_unavailable_message` used (`:767`) | Every HTTP attempt after a switch MUST rebuild `headers` for the NEW credential (Bearer token / `chatgpt-account-id` or `x-api-key` / env key changes to B's, never keeps stale A `Authorization` header or sends duplicate/conflicting auth headers!); error JSON/response body buffer lifetime valid during `failover` call (`error_body` pointer alive, header copied into 64-byte struct storage so it survives `http_response` teardown if needed); providers without `auth.ops` (static single key `provider_api_key` path — llamacpp, ollama, mock, single-key openai with no `api_key_pool_env`) NEVER fail over, NEVER rotate, and `provider_api_key()` signature/return unchanged (explicit regression test: single-key providers behave byte-for-byte as before!) | Loopback C tests (`test_http_provider.c`) |
 
-### Cross-vendor parameterization rule (one scenario spec, all adapters)
+### Per-route pool parameterization rule (one scenario spec, all adapters)
 
-After `hax-hlj.10` introduces the shared pool engine / adapter vtable, the pool state machine,
-model-based BFS explorer, and contract tests MUST NOT be written twice by copy-paste. They run
-through one parameterized harness interface instantiated for:
+With the shared pool engine in `src/providers/account_pool.c` implemented, the pool state machine,
+model-based BFS explorer, and contract checks are written once rather than copy-pasted per vendor.
+`tests/providers/test_pool_model.c` instantiates one parameterized harness for three adapters,
+each holding its own route-local `pool_state`:
 
-1. `codex` OAuth adapter (stored `(email, account_id)` pool, `chatgpt-account-id` header, Codex
-   marker classifier — `accounts.strategy` pin/unpin/remove/add enabled);
-2. static-key `key_pool` / shared static-key adapter (`api_key_pool_env` on `openai-compatible`,
-   `anthropic-compatible`, custom `providers.fakevendor`, and built-in `openai`/`anthropic` via
-   TLS+CONNECT proxy mock — env-name labels, header scheme Bearer vs `x-api-key` verified, no
+1. `codex` OAuth adapter (`ADAPTER_CODEX`: stored `(email, account_id)` pool, `chatgpt-account-id`
+   header, Codex marker classifier — pin/unpin/remove and `accounts.strategy` behavior);
+2. custom env-key `key_pool` adapter (`ADAPTER_KEY_POOL`: `api_key_pool_env` on a custom route —
+   env-name pool keys, Bearer vs `x-api-key` header scheme by wire dialect, optional
+   `codex-workspace-usage` classifier with `quota_failover` enabled in parameterized cases, no
    `login_add`/`remove` on env vars);
-3. custom `providers.<id>` store-backed pool slots where `.10` enables them (route ID pool key in
-   `cred_store` — never colliding with `openai` or another custom route).
+3. custom store-backed pool adapter (`ADAPTER_STORE_POOL`: `accounts.storage = "cred_store"` pool
+   slots keyed by route ID (`"spm0del"`) in `cred_store` — static token slots with their own
+   route-local `pool_state` and parameterized `codex-workspace-usage` classifier cases, keyed under
+   its own route ID rather than `"openai"` or `"codex"`).
 
-Adapter capability struct (`can_add`, `can_remove`, `has_quota_classifier`, `strategy_values`)
-parameterizes ONLY capabilities that genuinely differ by explicit contract. Every rule that is
-supposed to be identical across adapters (pin rejection atomicity, RR per user turn, hard pin
-blocking RR & failover, D4 meta stability, bounded pass, route/model/endpoint constancy, non-leak
-of other routes' keys, notice once-only semantics) runs unmodified across ALL instantiations and
-compares against ONE shared independent model.
+Built-in `openai` and `anthropic` static-key pools (mocked via TLS+CONNECT proxy) and wider
+multi-route scenarios are exercised in separate e2e tests rather than as additional
+`test_pool_model.c` instantiations.
+
+Adapter capability configuration parameterizes ONLY capabilities that genuinely differ by
+explicit contract (such as classifier/quota-failover enablement and store vs env backing). Every
+rule that is identical across the three parameterized adapters (pin rejection atomicity, RR per
+user turn, hard pin blocking RR & failover, D4 meta binding stability, bounded pass, serving
+credential auth header values, non-mutation of store `active_account_id` by failover, non-leak of
+other routes' keys, notice once-only semantics) is checked against ONE shared independent model.
+Route/model/endpoint constancy on the wire is asserted by the loopback and e2e invariance checks
+listed in Coverage overview and Section 8.
 
 ### Independent model-based state-machine oracle (`hax-hlj.13` item 2)
 
@@ -716,27 +805,26 @@ fail!). Record mutant ID -> failing test name.
   after an in-turn failover switch, the new account keeps serving for the rest of that user turn;
   and after any of those events the RR cursor tracks the serving account so subsequent user turns
   step to its next enabled, non-exhausted successor (never a stale pre-pin/pre-switch cursor). The
-  `.13` model encodes this rule for both `codex_auth` and the unified `.10` engine; where v1
-  `key_pool` keeps a stale `rr_cursor` after pin/unpin, tests record that baseline divergence as
-  failing evidence against the rule rather than silently matching v1 quirks.
+  `test_pool_model.c` reference model checks this rule across the parameterized `codex_auth`,
+  `key_pool`, and `store_pool` adapter instantiations against their public vtable observations.
 - **D-FAILOVER-64 (`stream_retry.c:19` `max_failovers = 64`)**: filed as Beads bug `hax-hlj.14`.
   Uncapped pool with `>64` members cannot complete one bounded pass because transport loop caps
   switches at 64. Fix: bound switches by pool pass semantics (auth source's own once-per-credential
   `quota_exhausted` marks already bound a pass at `<= N` switches) and raise/derive transport loop
   ceiling from pool size (or pass budget callback) rather than hardcoded 64. Verified red test with
   70-account pool (`T-FO-64`).
-- **D-KEYPOOL-DUP**: `key_pool` and `codex_auth` currently carry separate cursor/pin/preferred
-  implementations (drift already visible in cursor update differences). `hax-hlj.10` collapses them
-  onto one shared generic pool engine with thin vendor adapters — tests in `.11`/`.13` assert both
-  against the same model once unified (no duplicate assertion of internal representation, only
-  public vtable observations).
+- **D-KEYPOOL-DUP (resolved by `hax-hlj.10`)**: `codex_auth`, `key_pool`, and `store_pool` retain
+  adapter-specific credential containers and header schemes while sharing `pool_state`, canonical
+  pool-key encoding, target resolution, notice FIFO, RR stepping, and bounded quota failover in
+  `src/providers/account_pool.c`. `test_pool_model.c` asserts all three against the same model via
+  public vtable observations (not internal struct layout).
 
 ## Live validation handoff (`hax-hlj.4`)
 
-Everything in this section is DEFERRED to `.4`. `.4` runs interactively together with the user on
-the user's real Codex OAuth accounts and quota state — NEVER autonomously by an agent, NEVER as part
-of `scripts/check.py`, and ONLY after `.2` implementation is complete and `.3` offline tests pass
-on the feature branch.
+This section records the live validation protocol and policy checklist for `hax-hlj.4` (closed).
+Any further live runs use it interactively together with the user on the user's real Codex OAuth
+accounts and quota state — NEVER autonomously by an agent and NEVER as part of `scripts/check.py`.
+Listing its checks here records the `.4` protocol, not a claim that every check is re-run here.
 
 Prerequisites confirmed with the user before starting `.4`:
 
