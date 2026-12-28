@@ -10,12 +10,19 @@
 #include "system/spawn.h"
 #include "terminal/pager.h"
 
+static char *CAT_PATH;
+
 /* A pager named `name` in `dir` that records its arguments and what it reads beside itself. The
  * test replaces PATH, so the script names its commands by absolute path. */
 static void install_pager(const char *dir, const char *name)
 {
     char *path = xasprintf("%s/%s", dir, name);
-    char *script = xasprintf("#!/bin/sh\necho \"$*\" >'%s/args'\n/bin/cat >'%s/input'\n", dir, dir);
+    EXPECT(CAT_PATH != NULL);
+    if (CAT_PATH == NULL) {
+        free(path);
+        return;
+    }
+    char *script = xasprintf("#!/bin/sh\necho \"$*\" >'%s/args'\n'%s' >'%s/input'\n", dir, CAT_PATH, dir);
     EXPECT(fs_write_atomic(path, script, strlen(script), 0) == 0);
     EXPECT(chmod(path, 0755) == 0);
     free(script);
@@ -106,6 +113,7 @@ static void test_unusable_pager_is_reported(void)
 
 int main(void)
 {
+    CAT_PATH = fs_which("cat");
     test_configured_less_gets_color();
     test_fallback_prefers_less_over_more();
     test_unusable_pager_is_reported();

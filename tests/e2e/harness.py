@@ -85,9 +85,13 @@ def hermetic_env(home: Path) -> dict[str, str]:
         for key, value in os.environ.items()
         if not key.startswith(("HAX_", "XDG_"))
         and not key.endswith("_API_KEY")
-        and key not in ("PAGER", "LESS")
+        and key not in ("PAGER", "LESS", "NO_COLOR", "TERM", "COLORTERM", "COLORFGBG",
+                        "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE")
     }
     env["HOME"] = str(home)
+    # PTY/tmux scenarios get a deterministic terminal color context; pipe runs without a PTY may
+    # remain colorless, so this does not set a global/default TERM or change pipe-run theme behavior.
+    env.setdefault("COLORTERM", "truecolor")
     # Never fork real power-management helpers (caffeinate / systemd-inhibit).
     env["HAX_KEEP_AWAKE"] = "0"
     # Requests beyond the loopback fake endpoints fail at once.
