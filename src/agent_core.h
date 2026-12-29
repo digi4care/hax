@@ -49,6 +49,29 @@ const char *agent_provider_log_name(const struct provider *provider);
 /* Honor `no_session`; auto mode disables recording only for internal providers. */
 int agent_recording_enabled(const struct provider *provider);
 
+/* The route serving model requests when an active fallback differs from the session's
+ * configured primary selection. Owned strings live on the session; fallback state is
+ * process-local and never persisted into session selection metadata. */
+struct serving_route {
+    struct provider *provider; /* borrowed serving provider instance; NULL when inactive */
+    const char *provider_id; /* borrowed provider_stable_id(serving provider); NULL when inactive */
+    char *model;             /* owned serving model id */
+    char *model_label;       /* owned serving display label */
+    int active;              /* nonzero while a fallback target serves */
+    int unpinned;            /* credential-preflight fallback: no cooldown on primary */
+    int chain_index;         /* index of active target within its resolved chain */
+};
+
+/* Resolved view of the route one model request or compaction should use now. Every member is
+ * borrowed from the session or primary provider. */
+struct route_view {
+    struct provider *provider;
+    const char *provider_id;
+    const char *model;
+    const char *model_label;
+    const char *effort;
+};
+
 /* State shared by the interactive and one-shot frontends. String and vector fields are owned
  * except for provider_id, which remains valid only while the producing provider is alive. */
 struct agent_session {
@@ -78,7 +101,21 @@ struct agent_session {
      * Reconfiguration, a settings change, a reset, or a history cut also clears it, since each
      * can change whether a summary fits. Not persisted. */
     int compact_failures;
+
+    /* Active fallback serving route; zeroed (primary) at init, reconfigure, and resume. */
+    struct serving_route serving;
 };
+
+/* Free the session's active serving-route strings and reset serving to the primary route. */
+void agent_session_clear_serving(struct agent_session *session);
+
+/* Resolve the route model requests and compaction should currently use: `session->serving`
+ * while a fallback is active, otherwise the session's primary selection on `primary_provider`. */
+struct route_view agent_session_serving_view(const struct agent_session *session,
+                                             struct provider *primary_provider);
+
+/* Display label for `model` on `provider` (owned; falls back to the model id itself). */
+char *agent_model_label(struct provider *provider, const char *model);
 
 /* Initialize a session. A missing model is valid so the interactive frontend can prompt for one. */
 void agent_session_init(struct agent_session *session, struct provider *provider,
@@ -139,6 +176,25 @@ void agent_session_add_turn_usage(struct agent_session *session, const struct pr
 /* As agent_session_add_turn_usage, for one served attempt of a request. */
 void agent_session_add_attempt_usage(struct agent_session *session, const struct provider *provider,
                                      const struct attempt *attempt, enum item_origin origin);
+
+/* Route-explicit variants used by fallback-aware loops and compaction so usage, cost, and
+ * provenance attribute to the route that actually served the request without changing the
+ * session's configured primary identity. */
+void agent_session_add_turn_usage_for_route(struct agent_session *session,
+                                            const struct provider *provider, const char *model,
+                                            const char *model_label, const char *provider_id,
+                                            const char *effort, const struct stream_usage *usage,
+                                            long elapsed_ms, const struct stream_response *response,
+                                            enum item_origin origin);
+void agent_session_add_attempt_usage_for_route(struct agent_session *session,
+                                               const struct provider *provider, const char *model,
+                                               const char *model_label, const char *provider_id,
+                                               const char *effort, const struct attempt *attempt,
+                                               enum item_origin origin);
+struct agent_absorb_result agent_session_absorb_for_route(struct agent_session *session,
+                                                          struct turn *turn,
+                                                          const char *provider_id,
+                                                          const char *model);
 
 /* Add an interrupt marker unless the latest content is an already-marked tool result. */
 void agent_session_mark_interrupt(struct agent_session *session);

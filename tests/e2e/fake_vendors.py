@@ -98,6 +98,9 @@ class FakeVendors:
         self._label_to_key: dict[str, str] = {v: k for k, v in self._key_to_label.items()}
         self._scenarios: dict[str, Any] = {}
         self._scenario_index: dict[str, int] = {}
+        self._model_scenarios: dict[str, Any] = {}
+        self._model_scenario_index: dict[str, int] = {}
+        self._models_status: dict[str | None, int] = {}
 
         self.requests: list[dict[str, Any]] = []
         self._requests_lock = threading.Lock()
@@ -146,6 +149,7 @@ class FakeVendors:
             "prefix": prefix,
             "dialect": dialect,
             "models": models,
+            "model_meta": dict(cfg.get("model_meta") or {}),
             "hosts": list(cfg.get("hosts") or []),
             "default_scenario": cfg.get(
                 "default_scenario",
@@ -178,6 +182,9 @@ class FakeVendors:
 
         self._server = ThreadingHTTPServer((self.host, self._port_requested), Handler)
         self._server.daemon_threads = True
+        # Clients routinely close keep-alive GETs (/models probes) early; suppress socket teardown
+        # tracebacks so scenario failures stay legible.
+        setattr(self._server, "handle_error", lambda request, client_address: None)
         self._port = self._server.server_port
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -208,6 +215,10 @@ class FakeVendors:
         self._key_to_label[raw_key] = label
         self._label_to_key[label] = raw_key
 
+    def clear_requests(self) -> None:
+        with self._requests_lock:
+            self.requests.clear()
+
     def set_scenario(self, target: str, scenario: Any) -> None:
         key = self._label_to_key.get(target, target)
         if key not in self._key_to_label:
@@ -225,18 +236,40 @@ class FakeVendors:
     def set_default_scenario(self, scenario: Any) -> None:
         self.default_scenario = scenario
 
-    def _resolve_scenario(self, key: str | None) -> dict[str, Any]:
+    def set_model_scenario(self, model: str, scenario: Any) -> None:
+        """Key scenarios by exact wire model ID instead of API key (optional per-model fallback tests)."""
+        self._model_scenarios[model] = (
+            [_normalize_scenario(s) for s in scenario] if isinstance(scenario, list) else _normalize_scenario(scenario)
+        )
+        self._model_scenario_index[model] = 0
+
+    def set_models_status(self, route_id: str | None, status: int | None) -> None:
+        """Override HTTP status for GET /models on one route (or all routes when route_id is None)."""
+        if status is None:
+            self._models_status.pop(route_id, None)
+        else:
+            self._models_status[route_id] = status
+
+    @staticmethod
+    def _pick_scenario(scenario: Any, indices: dict[str, int], skey: str | None) -> dict[str, Any]:
+        if isinstance(scenario, list):
+            idx = indices.get(skey, 0)  # type: ignore[arg-type]
+            item = scenario[min(idx, len(scenario) - 1)]
+            if idx < len(scenario) - 1 and skey is not None:
+                indices[skey] = idx + 1
+            return _normalize_scenario(item)
+        return _normalize_scenario(scenario)
+
+    def _resolve_scenario(self, key: str | None, model: str | None = None) -> dict[str, Any]:
+        if model is not None and model in self._model_scenarios:
+            return self._pick_scenario(
+                self._model_scenarios[model], self._model_scenario_index, model
+            )
         if key is None:
             scenario = self.default_scenario
         else:
             scenario = self._scenarios.get(key, self.default_scenario)
-        if isinstance(scenario, list):
-            idx = self._scenario_index.get(key, 0)
-            item = scenario[min(idx, len(scenario) - 1)]
-            if idx < len(scenario) - 1 and key is not None:
-                self._scenario_index[key] = idx + 1
-            return _normalize_scenario(item)
-        return _normalize_scenario(scenario)
+        return self._pick_scenario(scenario, self._scenario_index, key)
 
     # ---- request handling -------------------------------------------------
     def _find_route(self, path: str, headers: dict[str, str]) -> str:
@@ -364,19 +397,33 @@ class FakeVendors:
 
         # models endpoint
         if method == "GET" and clean_path.endswith("/models"):
+            mstatus = self._models_status.get(route_id, self._models_status.get(None, 200))
+            if mstatus and mstatus != 200:
+                raw_err = json.dumps({"error": {"message": f"models unavailable ({mstatus})"}}).encode()
+                handler.send_response(mstatus)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(raw_err)))
+                handler.end_headers()
+                handler.wfile.write(raw_err)
+                handler.wfile.flush()
+                return
             models = route["models"]
+            mm = route.get("model_meta") or {}
+            entries = []
+            for m in models:
+                entry = {
+                    "id": m,
+                    "object": "model",
+                    "type": "model",
+                    "display_name": m,
+                    "created_at": "2025-01-01T00:00:00Z",
+                }
+                if isinstance(mm.get(m), dict):
+                    entry.update(mm[m])
+                entries.append(entry)
             payload = {
                 "object": "list",
-                "data": [
-                    {
-                        "id": m,
-                        "object": "model",
-                        "type": "model",
-                        "display_name": m,
-                        "created_at": "2025-01-01T00:00:00Z",
-                    }
-                    for m in models
-                ],
+                "data": entries,
                 "has_more": False,
             }
             raw = json.dumps(payload).encode()
@@ -400,21 +447,34 @@ class FakeVendors:
             return
 
         # scenario
-        spec = self._resolve_scenario(key)
+        spec = self._resolve_scenario(key, model_from_body)
         stype = str(spec.get("type", "ok")).lower()
 
         # error statuses
-        status_map = {"401": 401, "403": 403, "500": 500}
-        if stype in status_map or stype in ("bare-429", "header-quota-429", "body-quota-429"):
-            if stype == "bare-429":
+        status_map = {
+            "400": 400,
+            "401": 401,
+            "403": 403,
+            "404": 404,
+            "429": 429,
+            "500": 500,
+            "502": 502,
+            "503": 503,
+        }
+        if (
+            stype in status_map
+            or stype in ("bare-429", "header-quota-429", "body-quota-429")
+            or spec.get("status")
+        ):
+            if stype in ("bare-429", "header-quota-429", "body-quota-429"):
                 status = 429
-            elif stype == "header-quota-429":
-                status = 429
-            elif stype == "body-quota-429":
-                status = 429
-            else:
+            elif stype in status_map:
                 status = status_map[stype]
+            else:
+                status = int(spec["status"])
             handler.send_response(status)
+            if spec.get("retry_after_s") is not None:
+                handler.send_header("Retry-After", str(spec["retry_after_s"]))
             if stype == "header-quota-429":
                 hname = spec.get(
                     "header", spec.get("header_name", "x-codex-rate-limit-reached-type")
@@ -422,7 +482,7 @@ class FakeVendors:
                 hval = spec.get("marker", spec.get("header_value", "primary_rate_limit"))
                 handler.send_header(hname, hval)
             err_body: dict[str, Any] = {}
-            err_body["error"] = {"message": f"fake {stype}"}
+            err_body["error"] = {"message": spec.get("message") or f"fake {stype}"}
             if stype == "body-quota-429":
                 err_body["error"]["code"] = spec.get("code", "api_key_spend_limit_exceeded")
             if spec.get("code") and stype != "body-quota-429":
@@ -465,6 +525,28 @@ class FakeVendors:
                 pass
             return
 
+        if stype == "raw-sse":
+            # Exact OpenAI-completions SSE frames supplied by the test, then connection close
+            # (without [DONE]/finish_reason unless "done": True -> clean or midstream drop).
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Cache-Control", "no-cache")
+            handler.send_header("Connection", "close")
+            handler.send_header("Access-Control-Allow-Origin", "*")
+            handler.end_headers()
+            try:
+                for frame in spec.get("frames", []):
+                    payload = frame if isinstance(frame, str) else json.dumps(frame)
+                    block = f"data: {payload}\n\n"
+                    handler.wfile.write(block.encode())
+                    handler.wfile.flush()
+                if spec.get("done"):
+                    handler.wfile.write(b"data: [DONE]\n\n")
+                    handler.wfile.flush()
+            except Exception:
+                pass
+            return
+
         # streaming responses
         handler.send_response(200)
         handler.send_header("Content-Type", "text/event-stream")
@@ -498,7 +580,29 @@ class FakeVendors:
             tool = {"name": "read", "arguments": {"path": spec.get("path", self.tool_path)}}
         tool_map: dict[str, Any] = tool if isinstance(tool, dict) else {}
 
-        midstream_after = stype == "midstream-after"
+        midstream_after = stype == "midstream-after" or bool(spec.get("midstream_after"))
+
+        def make_fin(default_reason: str) -> dict[str, Any]:
+            fin_obj: dict[str, Any] = {
+                "id": "chatcmpl-fake",
+                "object": "chat.completion.chunk",
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": spec.get("finish_reason", default_reason),
+                    }
+                ],
+            }
+            if spec.get("in_tokens") is not None:
+                out_t = spec.get("out_tokens", 17)
+                fin_obj["usage"] = {
+                    "prompt_tokens": spec["in_tokens"],
+                    "completion_tokens": out_t,
+                    "total_tokens": spec["in_tokens"] + out_t,
+                }
+            return fin_obj
 
         def write_chat(chunks: list[str]) -> None:
             for c in chunks:
@@ -539,28 +643,33 @@ class FakeVendors:
                     ],
                 }
                 frames.append("data: " + json.dumps(chunk))
-                fin = {
-                    "id": "chatcmpl-fake",
-                    "object": "chat.completion.chunk",
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-                }
-                frames.append("data: " + json.dumps(fin))
+                frames.append("data: " + json.dumps(make_fin("tool_calls")))
             else:
-                chunk = {
-                    "id": "chatcmpl-fake",
-                    "object": "chat.completion.chunk",
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
-                }
-                frames.append("data: " + json.dumps(chunk))
-                fin = {
-                    "id": "chatcmpl-fake",
-                    "object": "chat.completion.chunk",
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                }
-                frames.append("data: " + json.dumps(fin))
+                if spec.get("reasoning"):
+                    rchunk = {
+                        "id": "chatcmpl-fake",
+                        "object": "chat.completion.chunk",
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    spec.get("reasoning_field", "reasoning"): spec["reasoning"]
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    frames.append("data: " + json.dumps(rchunk))
+                if text:
+                    chunk = {
+                        "id": "chatcmpl-fake",
+                        "object": "chat.completion.chunk",
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+                    }
+                    frames.append("data: " + json.dumps(chunk))
+                frames.append("data: " + json.dumps(make_fin("stop")))
             frames.append("data: [DONE]")
         elif dialect == "openai-responses":
             if is_tool:

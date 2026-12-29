@@ -50,12 +50,18 @@ static int sink_on_event(const struct stream_event *event, void *user)
             stream->error_message = xstrdup(event->u.error.message);
             stream->error_kind = event->u.error.kind;
         }
+        if (event->u.error.retry_after_ms > 0) {
+            stream->retry_after_ms = event->u.error.retry_after_ms;
+            stream->backoff_ms = event->u.error.retry_after_ms;
+        }
         if (event->u.error.usage) {
             stream->usage = *event->u.error.usage;
             attempt_log_record(&stream->attempts, event->u.error.usage, event->u.error.response);
         }
     } else if (event->kind == EV_RETRY) {
         attempt_log_retry(&stream->attempts, event->u.retry.usage, event->u.retry.delay_ms);
+        if (event->u.retry.delay_ms > 0)
+            stream->backoff_ms = event->u.retry.delay_ms;
     }
 
     if (sink->observer)
@@ -79,6 +85,8 @@ void agent_stream_request(struct agent_stream *stream, struct provider *provider
     free(stream->error_message);
     stream->error_message = NULL;
     stream->error_kind = API_ERROR_OTHER;
+    stream->retry_after_ms = 0;
+    stream->backoff_ms = 0;
     struct stream_sink sink = {
         .stream = stream,
         .observer = observer,

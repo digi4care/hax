@@ -182,6 +182,40 @@ static char *resolve_model_label(struct provider *provider, const char *model)
                                                : xstrdup(model);
 }
 
+char *agent_model_label(struct provider *provider, const char *model)
+{
+    char *label = resolve_model_label(provider, model);
+    return label ? label : (model ? xstrdup(model) : NULL);
+}
+
+void agent_session_clear_serving(struct agent_session *session)
+{
+    free(session->serving.model);
+    free(session->serving.model_label);
+    memset(&session->serving, 0, sizeof(session->serving));
+    session->serving.chain_index = -1;
+}
+
+struct route_view agent_session_serving_view(const struct agent_session *session,
+                                             struct provider *primary_provider)
+{
+    if (session->serving.active && session->serving.provider)
+        return (struct route_view){
+            .provider = session->serving.provider,
+            .provider_id = session->serving.provider_id,
+            .model = session->serving.model,
+            .model_label = session->serving.model_label,
+            .effort = session->effort,
+        };
+    return (struct route_view){
+        .provider = primary_provider,
+        .provider_id = session->provider_id,
+        .model = session->model,
+        .model_label = session->model_label,
+        .effort = session->effort,
+    };
+}
+
 /* The configured model, else the provider's default; NULL when neither names one. */
 static char *selected_model(const struct provider *provider)
 {
@@ -242,12 +276,14 @@ void agent_session_init(struct agent_session *session, struct provider *provider
                 session->tools[session->n_tools++] = *def;
         }
     }
+    session->serving.chain_index = -1;
     export_selection(provider, session);
 }
 
 void agent_session_reconfigure(struct agent_session *session, struct provider *provider)
 {
     char *new_model = selected_model(provider);
+    agent_session_clear_serving(session);
     char *new_model_label = resolve_model_label(provider, new_model);
     free(session->model);
     free(session->model_label);
@@ -269,7 +305,7 @@ int agent_session_resync_effort(struct agent_session *session, struct provider *
 {
     if (previous)
         *previous = NULL;
-    if (!session || !provider || !session->model || !*session->model)
+    if (!session || !provider || session->serving.active || !session->model || !*session->model)
         return 0;
     /* Bounded: this runs on the interactive foreground thread, and a router-autoload probe can
      * take minutes. A late report refines effort before the next prompt instead. */
@@ -301,6 +337,7 @@ void agent_session_free(struct agent_session *session)
     for (size_t i = 0; i < session->n_retired; i++)
         item_free(&session->retired[i]);
     free(session->retired);
+    agent_session_clear_serving(session);
     free(session->tools);
     free(session->system_prompt);
     free(session->model);
@@ -320,6 +357,7 @@ void agent_session_reset(struct agent_session *session)
     session->worked_ms = 0;
     session->last_user_turn_ms = -1;
     session->compact_failures = 0;
+    agent_session_clear_serving(session);
 }
 
 void agent_session_retire(struct agent_session *session, size_t from)
@@ -589,6 +627,7 @@ int agent_session_prepare_resumed(struct agent_session *session, struct provider
     /* Nothing here waits for metadata, but a due catalog refresh can run while the resumed prompt
      * sits idle instead of holding up the first send. */
     model_meta_prefetch(provider);
+    agent_session_clear_serving(session);
     out->tail = agent_session_resume_tail(session);
     return 0;
 }
@@ -602,41 +641,56 @@ static char *label_if_distinct(const char *label, const char *wire_id)
     return xstrdup(label);
 }
 
-static void fill_provenance(struct turn_provenance *provenance, struct agent_session *session,
-                            const struct provider *provider, const struct stream_response *response)
+static void fill_provenance_fields(struct turn_provenance *provenance,
+                                   const struct provider *provider, const char *model_label,
+                                   const char *provider_id, const char *effort, const char *model,
+                                   const struct stream_response *response)
 {
-    provenance->provider_label =
-        label_if_distinct(provider ? provider->name : NULL, session->provider_id);
-    provenance->model_label = label_if_distinct(session->model_label, session->model);
-    provenance->effort = session->effort && *session->effort ? xstrdup(session->effort) : NULL;
+    provenance->provider_label = label_if_distinct(provider ? provider->name : NULL, provider_id);
+    provenance->model_label = label_if_distinct(model_label, model);
+    provenance->effort = effort && *effort ? xstrdup(effort) : NULL;
     if (!response)
         return;
 
-    provenance->served_model = label_if_distinct(response->model, session->model);
+    provenance->served_model = label_if_distinct(response->model, model);
     provenance->route = response->route ? xstrdup(response->route) : NULL;
     provenance->response_id = response->id ? xstrdup(response->id) : NULL;
+}
+
+void agent_session_add_turn_usage_for_route(struct agent_session *session,
+                                            const struct provider *provider, const char *model,
+                                            const char *model_label, const char *provider_id,
+                                            const char *effort, const struct stream_usage *usage,
+                                            long elapsed_ms, const struct stream_response *response,
+                                            enum item_origin origin)
+{
+    struct turn_usage *turn_usage = agent_turn_usage_new(usage, elapsed_ms, provider, model);
+    if (!turn_usage)
+        return;
+    fill_provenance_fields(&turn_usage->provenance, provider, model_label, provider_id, effort,
+                           model, response);
+    agent_session_append(session, (struct item){
+                                      .kind = ITEM_TURN_USAGE,
+                                      .usage = turn_usage,
+                                      .origin = origin,
+                                      .provider = provider_id ? xstrdup(provider_id) : NULL,
+                                      .model = model && *model ? xstrdup(model) : NULL,
+                                  });
 }
 
 void agent_session_add_turn_usage(struct agent_session *session, const struct provider *provider,
                                   const struct stream_usage *usage, long elapsed_ms,
                                   const struct stream_response *response, enum item_origin origin)
 {
-    struct turn_usage *turn_usage =
-        agent_turn_usage_new(usage, elapsed_ms, provider, session->model);
-    if (!turn_usage)
-        return;
-    fill_provenance(&turn_usage->provenance, session, provider, response);
-    agent_session_append(
-        session, (struct item){
-                     .kind = ITEM_TURN_USAGE,
-                     .usage = turn_usage,
-                     .origin = origin,
-                     .provider = session->provider_id ? xstrdup(session->provider_id) : NULL,
-                     .model = session->model && *session->model ? xstrdup(session->model) : NULL,
-                 });
+    agent_session_add_turn_usage_for_route(session, provider, session->model, session->model_label,
+                                           session->provider_id, session->effort, usage, elapsed_ms,
+                                           response, origin);
 }
 
-struct agent_absorb_result agent_session_absorb(struct agent_session *session, struct turn *turn)
+struct agent_absorb_result agent_session_absorb_for_route(struct agent_session *session,
+                                                          struct turn *turn,
+                                                          const char *provider_id,
+                                                          const char *model)
 {
     struct agent_absorb_result result = {.items_from = session->n_items};
     size_t count = 0;
@@ -648,8 +702,8 @@ struct agent_absorb_result agent_session_absorb(struct agent_session *session, s
         /* Reasoning can be model-bound. Display identity also distinguishes custom endpoints
          * that share one constructor. */
         if (items[i].kind == ITEM_REASONING) {
-            items[i].provider = session->provider_id ? xstrdup(session->provider_id) : NULL;
-            items[i].model = session->model ? xstrdup(session->model) : NULL;
+            items[i].provider = provider_id ? xstrdup(provider_id) : NULL;
+            items[i].model = model ? xstrdup(model) : NULL;
         }
         agent_session_append(session, items[i]);
     }
@@ -657,16 +711,44 @@ struct agent_absorb_result agent_session_absorb(struct agent_session *session, s
     return result;
 }
 
-void agent_session_add_attempt_usage(struct agent_session *session, const struct provider *provider,
-                                     const struct attempt *attempt, enum item_origin origin)
+struct agent_absorb_result agent_session_absorb(struct agent_session *session, struct turn *turn)
+{
+    const char *provider_id =
+        session->serving.active ? session->serving.provider_id : session->provider_id;
+    const char *model = session->serving.active ? session->serving.model : session->model;
+    return agent_session_absorb_for_route(session, turn, provider_id, model);
+}
+
+static void add_attempt_usage_route(struct agent_session *session, const struct provider *provider,
+                                    const char *model, const char *model_label,
+                                    const char *provider_id, const char *effort,
+                                    const struct attempt *attempt, enum item_origin origin)
 {
     struct stream_response response = {
         .id = attempt->response_id,
         .model = attempt->served_model,
         .route = attempt->route,
     };
-    agent_session_add_turn_usage(session, provider, &attempt->usage, attempt->elapsed_ms, &response,
-                                 origin);
+    agent_session_add_turn_usage_for_route(session, provider, model, model_label, provider_id,
+                                           effort, &attempt->usage, attempt->elapsed_ms, &response,
+                                           origin);
+}
+
+void agent_session_add_attempt_usage_for_route(struct agent_session *session,
+                                               const struct provider *provider, const char *model,
+                                               const char *model_label, const char *provider_id,
+                                               const char *effort, const struct attempt *attempt,
+                                               enum item_origin origin)
+{
+    add_attempt_usage_route(session, provider, model, model_label, provider_id, effort, attempt,
+                            origin);
+}
+
+void agent_session_add_attempt_usage(struct agent_session *session, const struct provider *provider,
+                                     const struct attempt *attempt, enum item_origin origin)
+{
+    add_attempt_usage_route(session, provider, session->model, session->model_label,
+                            session->provider_id, session->effort, attempt, origin);
 }
 
 void agent_flush_logs(struct transcript_log *tlog, struct session_log *slog,

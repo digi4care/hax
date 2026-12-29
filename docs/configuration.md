@@ -82,7 +82,8 @@ as nested objects:
 ```
 
 Flat dotted keys such as `"compact.threshold": 80` are also accepted for scalar settings. Keep
-structured values such as `providers`, `presets`, and `catalog.models` nested for clarity.
+structured values such as `providers`, `presets`, `provider_fallbacks`, and `catalog.models`
+nested for clarity.
 
 Scalar strings, numbers, and booleans are accepted. Booleans recognize `1/0`, `true/false`,
 `yes/no`, and `on/off`, case-insensitively. Durations accept seconds or `ms`, `s`, `m`, and `h`
@@ -207,6 +208,139 @@ it. The command preserves other loaded keys but normalizes JSON formatting. Beca
 the configuration loaded at startup, do not edit the file concurrently in another window. Existing
 preset names require confirmation before replacement; their description is retained.
 
+## Provider fallback chains
+
+`provider_fallbacks` sets up ordered failover from a primary provider/model route to other
+explicitly listed routes when the primary cannot serve a request. It is separate from credential
+pools: account rotation and quota failover (`accounts.strategy`, `accounts.quota_failover`) switch
+credentials *within* one route, while a fallback chain moves to another provider and/or model
+route. Fallback never sends requests to a destination you did not list and never rotates across
+providers round-robin.
+
+Set `provider_fallbacks` in `config.json` as a nested object rather than flat dotted keys, because
+model IDs can contain dots and slashes. It has no `HAX_*` environment variable.
+
+```json
+{
+  "provider": "openai",
+  "model": "gpt-5.6-sol",
+  "provider_fallbacks": {
+    "openai/gpt-5.6-sol": [
+      "codex/*",
+      "openrouter/openai/gpt-5.6-sol"
+    ],
+    "openai/*": [
+      "openrouter/*"
+    ]
+  }
+}
+```
+
+Each key of `provider_fallbacks` names a primary route and its array lists fallback targets in the
+exact order hax tries them:
+
+- **Selector grammar:** write `provider/model` or `provider/*`, split on the **first** slash. Both
+  the provider part and model part must be non-empty. The model part is either a literal model ID
+  — which may itself contain slashes, as in `openrouter/openai/gpt-5.6-sol` — or exactly `*`.
+  Prefix or partial wildcards such as `gpt-*` and effort suffixes are not accepted.
+- **Exact keys beat wildcards; chains never concatenate:** for a primary route, an exact
+  `provider/model` key wins over that provider's `provider/*` key, and only the winning key's
+  array is used. In the example above, `openai`/`gpt-5.6-sol` uses `codex/*` then
+  `openrouter/openai/gpt-5.6-sol`, and `openai/*` is not appended to that chain.
+- **Target wildcards keep the primary model ID:** a `provider/model` target names one exact
+  route, while a `provider/*` target swaps only the provider and keeps the primary's model ID
+  after the first slash (including any slashes inside the model ID). Above, `codex/*` becomes
+  `codex/gpt-5.6-sol`, and `openrouter/*` under `openai/*` keeps the selected OpenAI model's ID.
+  Use a `provider/*` target only where the target provider serves that model ID.
+- **Built-in and custom providers:** keys and targets accept shipped provider ids and custom
+  `providers.<id>` names. Custom targets keep their own `base_url`, protocol, and header settings.
+- **Deduplication, primary omission, and bounded walks:** targets are canonicalized to
+  provider/model, duplicates are collapsed keeping the first occurrence, and any entry that
+  resolves back to the primary route itself is omitted. A walk never wraps around to the start,
+  and chains never chain recursively: a fallback target's own `provider_fallbacks` entry is
+  never followed.
+
+Malformed selectors (a missing slash, an empty provider or model part, a partial `*` wildcard, or an
+effort suffix) and unknown provider ids in either keys or targets are configuration errors: hax
+rejects them when loading configuration and never treats them as a reason to fall back. Model
+existence is different because model discovery is asynchronous: hax does not block config loading
+to check every listed model. A configured candidate whose model cannot be resolved or is
+unavailable at runtime fails as that candidate and advances only to the next configured target.
+
+### When fallback runs and when it does not
+
+- **After route-local retries and account pools:** once the active route's own transport retries
+  and account-pool handling are exhausted, any terminal provider error (such as rate limits,
+  quota or server errors, or transport failures) can advance to the chain. Candidates are visited
+  in array order, each configured candidate at most once per walk, and the walk stops at the first
+  success. Route-local `accounts.strategy` (`failover` or `round-robin`) and pool rules are
+  unchanged: a fallback to another model on the same provider reuses that route's provider and
+  account pool, while a fallback to another provider uses that provider's own instance,
+  credentials, and pool.
+- **No-credential preflight before sending:** before sending a request, if the selected valid
+  primary route has no usable credential (for example, no API key set and no usable login), hax
+  starts walking the configured chain immediately. A configured candidate with no usable
+  credential is also skipped in favor of the next configured candidate. Fallback entered for a
+  missing primary credential is unpinned and starts no cooldown on the primary (see below).
+- **Unavailable candidate models:** a candidate whose model fails runtime resolution or is
+  unavailable is skipped to the next configured target, never to an unconfigured route.
+- **No replay after visible output or tool calls:** once any non-whitespace answer text or a
+  tool-call event from a response has been emitted to output, hax never replays that response
+  through another provider, so you do not get partial answers spliced together or repeated tool
+  side effects. An attempt that produced only reasoning before failing may be discarded and
+  retried on the next candidate; failed reasoning is not added to session history.
+- **Never on cancellation, size recovery, config errors, or refusals:** cancelling a request
+  stops fallback, and hax checks for cancellation before sending each next candidate. Fallback
+  also never initiates or continues during context-window overflow recovery by compaction
+  (hax compacts and carries on instead), on malformed `provider_fallbacks` configuration or
+  unknown provider selectors, or on an ordinary assistant refusal (a normal reply declining your
+  request is a completed response, not a provider failure).
+
+### Context, effort, and credentials sent to fallbacks
+
+Only explicitly configured targets receive fallback requests, and every target receives the same
+conversation context, tool definitions, and session reasoning effort as the primary: the system
+prompt, project context, conversation history, and tool results are all sent to that target's
+provider. Hax keeps the session's `effort` setting and has no per-target effort in fallback
+selectors; if the target model does not offer that level, hax applies the nearest-level rule under
+[Files and resolution](#files-and-resolution).
+
+Each target uses its own protocol adapter, endpoint, credentials, and account pool — its
+`providers.<id>` settings, `api_key`/`api_key_env` or `api_key_pool_env`, or its `/login` session
+for `codex` — and never borrows the primary provider's key for a different service. Errors and
+diagnostics do not expose secrets. Because fallback providers receive your full request context
+and tool outputs, list only providers whose retention, training, and pricing terms you accept for
+your prompts and code; see the provider-specific notes in
+[providers.md](./providers.md) and [Credential pools](#credential-pools).
+
+### Cooldown, resume, and attribution
+
+- **Provider-error cooldown:** cooldown applies only when fallback was triggered by a terminal
+  provider error. The failed primary route cools down according to the provider's `Retry-After`
+  response header or hax's existing error-specific timing/backoff; the 5-minute default applies
+  only when that provider error gives no usable timing or reason.
+- **Stickiness and retrying after a provider error:** an error-triggered fallback that succeeded
+  stays active through the rest of that user turn (all of its tool calls and model round-trips)
+  and on later user turns while the primary cooldown is still running. Once the cooldown expires,
+  hax retries the primary only at the next top-level user-turn boundary (your next new prompt),
+  not mid-tool-loop.
+- **No-credential preflight is unpinned and has no cooldown:** when fallback started only because
+  the primary had no usable credential, hax sets no artificial cooldown on the primary. Instead,
+  hax rechecks the primary's credential at each next top-level user turn and returns to the
+  primary as soon as a usable credential becomes available.
+- **Compaction on the serving route:** compaction uses the active serving route rather than a
+  cooled-down or credential-less primary, including its context window limit.
+- **Resume starts at primary:** active fallback and cooldown state live in memory only and do not
+  rewrite the session's provider/model selection. Resuming a session (`hax -c` or `--resume`)
+  starts from the configured primary route (the session's unchanged primary selection), not the
+  fallback that last served it.
+- **Primary identity vs serving route:** fallback keeps your configured primary selection and the
+  session's saved primary metadata unchanged. Separately, hax tracks which route actually served
+  each response and attributes token usage, attempt accounting, cost estimates, reasoning
+  provenance (the provider/model stored with reasoning items), transcript display, and compaction
+  context accounting to that serving route. `/accounts` commands, hard account pins, and
+  `active_account_id` defaults are unaffected.
+
 ## Setting reference
 
 The tables below cover persistent and environment configuration. `/config` is the best source for
@@ -222,6 +356,7 @@ provider-dependent.
 | `model` | `HAX_MODEL` | — | Provider-specific model id. |
 | `effort` | `HAX_EFFORT` | — | Provider-specific reasoning effort; empty omits it. |
 | `accounts.strategy` | `HAX_ACCOUNTS_STRATEGY` | `failover` | Pool selection strategy (`failover` or `round-robin`); per-route override and rules in [Credential pools](#credential-pools). |
+| `provider_fallbacks` | — | unset | Ordered fallback chains across provider/model routes (nested JSON object only); syntax and rules in [Provider fallback chains](#provider-fallback-chains). |
 | `system_prompt` | `HAX_SYSTEM_PROMPT` | built in | Replace the base prompt; `@path` reads a file; `(none)` removes the entire system message. |
 | `system_prompt_append` | `HAX_SYSTEM_PROMPT_APPEND` | — | Append text or an `@path` file to the base prompt. |
 | `no_env` | `HAX_NO_ENV` | off | Omit the Environment section. |
@@ -511,6 +646,10 @@ it stops retrying that pass and reports
 Switch notices appear in the session view and on stderr as account-switch notices are drained.
 Exhaustion marks are memory-only and are never written to `auth.json`. For Codex's non-destructive
 refresh and `needs re-login` behavior, see [providers.md](./providers.md#codex).
+
+Credential pools only move between credentials on one provider route. To move between different
+provider/model routes when a route fails or has no usable credential, see
+[Provider fallback chains](#provider-fallback-chains).
 
 ### Provider-specific and development settings
 

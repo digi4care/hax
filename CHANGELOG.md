@@ -9,6 +9,13 @@ notes (see [docs/releasing.md](docs/releasing.md)).
 
 ### Added
 
+- Optional `provider_fallbacks` chains in `config.json` fail over in order across provider/model
+  routes you list explicitly (exact `provider/model` or `provider/*` selectors). Fallback runs
+  after local retries and account-pool handling — or before sending when the primary has no usable
+  credential — with the same context, tools, and effort sent to each configured target, using that
+  route's own credentials. Your primary selection is unchanged for resume, while usage, cost,
+  reasoning provenance, and transcript display reflect the serving route. See
+  [docs/configuration.md](docs/configuration.md#provider-fallback-chains).
 - Codex can hold several ChatGPT accounts in one pool: `/login` adds another account, `/accounts`
   manages them (`list`, `add`, `remove`, `pin`, `unpin`), and `/logout` signs out the active
   account (use `/accounts remove` to remove one from the pool).

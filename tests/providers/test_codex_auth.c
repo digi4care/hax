@@ -2108,7 +2108,8 @@ static void drop_store_pool_index(size_t drop_idx)
         return;
     json_t *accounts = json_object_get(entry, "accounts");
     EXPECT(json_is_array(accounts));
-    EXPECT(json_array_remove(accounts, (json_int_t)drop_idx) == 0);
+    // json_int_t is a macro from generated jansson_config.h, not a header typedef.
+    EXPECT(json_array_remove(accounts, (json_int_t)drop_idx) == 0); // NOLINT(misc-include-cleaner)
     EXPECT(cred_store_set("codex", entry) == 0);
     json_decref(entry);
 }

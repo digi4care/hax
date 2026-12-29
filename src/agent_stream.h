@@ -30,6 +30,8 @@ struct agent_stream {
     struct attempt_log attempts;
     char *error_message;            /* owned; the error the latest request failed with, or NULL */
     enum api_error_kind error_kind; /* why the latest request failed; OTHER when it did not */
+    long retry_after_ms;            /* provider Retry-After on failure, or 0 when unreported */
+    long backoff_ms;                /* latest retry delay or Retry-After, for cooldown timing */
 };
 
 void agent_stream_init(struct agent_stream *stream);
