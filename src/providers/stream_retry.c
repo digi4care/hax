@@ -150,7 +150,8 @@ int stream_retry_run(const struct stream_retry *request, stream_cb callback, voi
                             .http_status = (int)response.status,
                             .code = said.code,
                             .detail = said.detail,
-                            .usage = stranded_usage},
+                            .usage = stranded_usage,
+                            .retry_after_ms = response.retry_after_ms},
             };
             callback(&error, callback_user);
             api_error_body_free(&said);

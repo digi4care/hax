@@ -257,6 +257,13 @@ const struct provider_def *provider_find(const char *name)
     return NULL;
 }
 
+const struct provider_def *provider_find_shipped(const char *name)
+{
+    if (!name)
+        return NULL;
+    return shipped_find(provider_canonical_id(name));
+}
+
 const char *provider_display_name(const struct provider_def *def)
 {
     char *key = xasprintf("providers.%s.display_name", def->id);

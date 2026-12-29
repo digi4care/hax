@@ -118,6 +118,10 @@ struct provider_def {
  * precedence; returns NULL when no provider is registered. */
 const struct provider_def *provider_find(const char *name);
 
+/* Look up only a compiled-in shipped def by name (canonicalizing former ids) without touching
+ * the config-defined provider cache, which is built once after configuration loads. */
+const struct provider_def *provider_find_shipped(const char *name);
+
 /* Display label without constructing the provider: the configured providers.<id>.display_name,
  * else the def's default, else the id. Borrowed; valid until the next config write. */
 const char *provider_display_name(const struct provider_def *def);

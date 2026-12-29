@@ -107,16 +107,24 @@ int compact_auto_enabled(const struct agent_session *session)
     return config_bool("compact.auto") && session->compact_failures < COMPACT_MAX_AUTO_FAILURES;
 }
 
+static struct route_view compact_route(const struct compact_params *params)
+{
+    return agent_session_serving_view(params->session, params->provider);
+}
+
 int compact_due(const struct agent_session *session, struct provider *provider,
                 const char *pending_prompt)
 {
     if (!provider || !session->model || !compact_auto_enabled(session))
         return 0;
+    struct route_view route = agent_session_serving_view(session, provider);
+    if (!route.provider || !route.model)
+        return 0;
     long tokens = agent_session_context_estimate(session);
     if (tokens < 0)
         return 0;
     return compact_over_threshold(tokens + text_token_estimate(pending_prompt),
-                                  model_meta_context(provider, session->model),
+                                  model_meta_context(route.provider, route.model),
                                   config_int("compact.threshold"));
 }
 
@@ -160,9 +168,10 @@ static void summary_request_init(struct summary_request *request,
                                  const struct compact_params *params)
 {
     memset(request, 0, sizeof(*request));
+    struct route_view route = compact_route(params);
     request->base_context = agent_session_context(params->session);
-    request->base_context.image_input =
-        model_meta_image_input(params->provider, params->session->model);
+    request->base_context.effort = route.effort;
+    request->base_context.image_input = model_meta_image_input(route.provider, route.model);
     request->base_context.session_id = session_log_id(params->session_log);
     request->borrowed_count = request->base_context.n_items;
     request->capacity = request->borrowed_count + 1;
@@ -238,8 +247,9 @@ static void append_rejected_response(struct summary_request *request, struct ite
 static void stream_summary_request(const struct compact_params *params, struct agent_stream *stream,
                                    const struct context *context, struct compact_result *result)
 {
+    struct route_view route = compact_route(params);
     result->attempts++;
-    agent_stream_request(stream, params->provider, context, params->session->model, NULL, NULL,
+    agent_stream_request(stream, route.provider, context, route.model, NULL, NULL,
                          params->hooks.poll, params->hooks.user);
 }
 
@@ -312,13 +322,15 @@ static char *summarize_text(const struct compact_params *params, struct agent_st
     context.session_id = session_log_id(params->session_log);
     const struct item *window = context.items;
     size_t window_count = context.n_items;
+    struct route_view route = compact_route(params);
+    context.effort = route.effort;
     context.tools = NULL;
     context.n_tools = 0;
     char *prompt = build_summary_prompt(params->instructions);
     long overhead = text_token_estimate(context.system_prompt) +
                     text_token_estimate(TEXT_REQUEST_HEAD) +
                     text_token_estimate(TEXT_REQUEST_TAIL) + text_token_estimate(prompt);
-    long context_limit = model_meta_context(params->provider, params->session->model);
+    long context_limit = model_meta_context(route.provider, route.model);
     long base = context_limit > 0 ? context_limit - compact_reserve(context_limit) : 0;
     long last_rejected = LONG_MAX;
 
@@ -372,7 +384,8 @@ static char *generate_summary(const struct compact_params *params, struct agent_
     summary_request_destroy(&request);
     if (summary)
         return summary;
-    long context_limit = model_meta_context(params->provider, params->session->model);
+    struct route_view route = compact_route(params);
+    long context_limit = model_meta_context(route.provider, route.model);
     if (kept_calling_tools || agent_stream_rejected_for_size(stream, context_limit))
         return summarize_text(params, stream, result);
     return NULL;
@@ -398,9 +411,11 @@ static void flush_compaction_logs(const struct compact_params *params)
 static void append_attempt_usage(const struct compact_params *params, const struct attempt_log *log,
                                  size_t first, size_t end)
 {
+    struct route_view route = compact_route(params);
     for (size_t i = first; i < end; i++)
-        agent_session_add_attempt_usage(params->session, params->provider, &log->attempts[i],
-                                        ITEM_ORIGIN_COMPACTION);
+        agent_session_add_attempt_usage_for_route(
+            params->session, route.provider, route.model, route.model_label, route.provider_id,
+            route.effort, &log->attempts[i], ITEM_ORIGIN_COMPACTION);
 }
 
 static int hooks_tick(void *user)
@@ -428,14 +443,21 @@ void compact_run(const struct compact_params *params, struct compact_result *res
     /* A compaction right after resuming can precede the model probe. The effort resync below
      * waits for it without a cancel hook, so wait here first, where the poll hook can end it. */
     struct compact_hooks hooks = params->hooks;
-    model_meta_wait_ms(params->provider, MODEL_META_WAIT_MS, hooks_tick, &hooks);
+    struct route_view route = compact_route(params);
+    if (!route.provider || !route.model) {
+        result->outcome = COMPACT_NO_MODEL;
+        return;
+    }
+    model_meta_wait_ms(route.provider, MODEL_META_WAIT_MS, hooks_tick, &hooks);
     if (hooks_tick(&hooks)) {
         result->outcome = COMPACT_CANCELLED;
         return;
     }
 
-    /* A resumed session may compact before its first ordinary turn, so resolve effort here too. */
-    agent_session_resync_effort(params->session, params->provider, params->session_log, NULL);
+    /* A resumed session may compact before its first ordinary turn, so resolve effort here too.
+     * Fallback serving keeps the session's primary effort untouched. */
+    if (!params->session->serving.active)
+        agent_session_resync_effort(params->session, params->provider, params->session_log, NULL);
 
     struct agent_stream stream;
     agent_stream_init(&stream);

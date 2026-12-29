@@ -1501,7 +1501,9 @@ static void test_t_rr_09_multiproc(void)
             const char *t2 = json_string_value(json_object_get(res, "turn2"));
             EXPECT(t1 && strcmp(t1, "W_a") == 0);
             EXPECT(t2 && strcmp(t2, "W_b") == 0);
-            EXPECT(json_integer_value(json_object_get(res, "pid")) == (json_int_t)pids[i]);
+            // json_int_t is a macro from generated jansson_config.h, not a header typedef.
+            EXPECT(json_integer_value(json_object_get(res, "pid")) ==
+                   (json_int_t)pids[i]); // NOLINT(misc-include-cleaner)
             json_decref(res);
         }
     }

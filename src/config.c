@@ -12,6 +12,7 @@
 
 #include "diag.h"
 #include "provider.h"
+#include "provider_fallback.h"
 #include "xalloc.h"
 #include "system/fs.h"
 #include "system/path.h"
@@ -442,6 +443,11 @@ static int load_tier(json_t **tier, const char *text)
         return -1;
     }
     if (tier_accounts_strategy_valid(root) != 0) {
+        json_decref(root);
+        return -1;
+    }
+
+    if (provider_fallback_validate_tier(root) != 0) {
         json_decref(root);
         return -1;
     }

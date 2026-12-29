@@ -83,6 +83,7 @@ test_sources = [
     'providers/test_codex_settings.c',
     'providers/test_deepseek.c',
     'providers/test_provider_config.c',
+    'providers/test_provider_fallback_config.c',
     'providers/test_http_provider.c',
     'providers/test_llamacpp.c',
     'providers/test_mock.c',
@@ -219,6 +220,10 @@ e2e_scenarios = [
     'codex_pool_add_routing',
     'cross_vendor_pools',
     'pool_cross_layer',
+    'provider_fallback_basic',
+    'provider_fallback_streaming',
+    'provider_fallback_routing',
+    'provider_fallback_session',
     'codex_no_provider',
     'repl_accounts',
     'repl_accounts_codex',
@@ -252,7 +257,14 @@ foreach name : e2e_scenarios
         priority: 1,
         # Token read-timeout subcase waits out the 30s client token POST timeout; the cross-vendor
         # matrix runs 8 sub-scenarios with multiple tmux sessions and 429 prompt turns.
-        timeout: {'codex_refresh_concurrency': 180, 'cross_vendor_pools': 420}.get(name, 60),
+        timeout: {
+            'codex_refresh_concurrency': 180,
+            'cross_vendor_pools': 420,
+            'provider_fallback_basic': 180,
+            'provider_fallback_streaming': 180,
+            'provider_fallback_routing': 180,
+            'provider_fallback_session': 180,
+        }.get(name, 60),
         # codex_login browser flow binds fixed localhost ports 1455/1457.
         is_parallel: not (name in ['fake_oauth_harness', 'codex_pool_add_routing', 'codex_no_provider']),
     )

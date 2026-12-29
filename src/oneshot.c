@@ -21,6 +21,7 @@
 #include "item.h"
 #include "model_meta.h"
 #include "provider.h"
+#include "provider_fallback.h"
 #include "session.h"
 #include "transcript.h"
 #include "render/markdown.h"
@@ -390,8 +391,9 @@ static void print_stats_line(const struct oneshot_state *state, double spend, in
                              int tty)
 {
     char segments[AGENT_STATS_MAX_SEGMENTS][AGENT_STATS_SEGMENT_LEN];
+    struct route_view route = agent_session_serving_view(&state->session, state->provider);
     int segment_count = agent_format_stats_segments(
-        segments, state->context_tokens, model_meta_context(state->provider, state->session.model),
+        segments, state->context_tokens, model_meta_context(route.provider, route.model),
         monotonic_ms() - state->started_ms, spend, spend_approx);
 
     fputs(tty ? ANSI_DIM : "", stderr);
@@ -695,6 +697,8 @@ int oneshot_run(struct provider *provider, const char *prompt, const struct hax_
 
     /* The REPL's compaction before a send: the loop compacts only at seams it reaches itself,
      * so a resumed record over the threshold is compacted here. */
+    if (startup_stop == AGENT_SIGNAL_NONE)
+        provider_fallback_begin_user_turn(&state.session, state.provider);
     if (startup_stop == AGENT_SIGNAL_NONE && compact_due(&state.session, state.provider, prompt)) {
         auto_compact(COMPACT_THRESHOLD, &state);
         /* A stop during the compaction cancels the whole send, like the REPL's pre-send

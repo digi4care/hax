@@ -125,7 +125,9 @@ static enum cred_store_verdict bump_counter(json_t *entry, json_t **replacement,
     (void)ctx;
     if (!entry)
         return CRED_STORE_KEEP;
-    json_int_t count = json_integer_value(json_object_get(entry, "count"));
+    // json_int_t is a macro from generated jansson_config.h (CMake jansson), not a header typedef.
+    json_int_t count = // NOLINT(misc-include-cleaner)
+        json_integer_value(json_object_get(entry, "count"));
     json_incref(entry);
     json_object_set_new(entry, "count", json_integer(count + 1));
     *replacement = entry;

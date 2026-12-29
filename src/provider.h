@@ -116,6 +116,8 @@ struct stream_event {
             /* Identity captured before the failure, or NULL; a retained
              * usage record owes the same attribution as EV_DONE's. */
             const struct stream_response *response;
+            /* Provider Retry-After backoff in ms when reported, else 0. */
+            long retry_after_ms;
         } error;
     } u;
 };

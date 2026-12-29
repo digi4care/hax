@@ -38,6 +38,58 @@ If an explicitly selected provider cannot start, the REPL opens without one and 
 `/provider`; one-shot mode exits with an error. A one-shot banner on stderr identifies the provider,
 model, effort, and whether selection was automatic.
 
+## Provider fallback chains
+
+Account pools rotate credentials on one provider route, but sometimes the whole route cannot
+serve: its keys run out, the provider has an outage, or you have no usable credential for it. An
+optional `provider_fallbacks` object in `config.json` names ordered backup routes — exact
+`provider/model` targets, or `provider/*` targets that keep your primary model ID on another
+provider — to try when the primary cannot serve. Selector grammar, exact-vs-wildcard precedence,
+and all edge rules are in
+[Provider fallback chains](./configuration.md#provider-fallback-chains).
+
+What to expect when you configure fallback chains:
+
+- **Ordered route failover, separate from account rotation:** `accounts.strategy` (`failover`
+  or `round-robin`) and `accounts.quota_failover` still rotate only within a route's own account
+  pool. Fallback chains try only the routes you listed, in the order you listed them, with no
+  provider-level round-robin, no wrap-around, and no following a target's own fallback chain.
+- **Local retries and pool failover first, plus a no-credential preflight:** hax exhausts the
+  primary's transport retries and account-pool handling before walking the chain after a terminal
+  provider error. Before sending a request, a valid primary with no usable credential starts the
+  chain immediately. A configured candidate with no usable credential or a model that cannot be
+  resolved at runtime is skipped for the next configured candidate.
+- **Visible output and failure boundaries:** once non-whitespace answer text or a tool-call event
+  has been emitted, hax never replays that response on another provider; only an attempt that
+  failed after producing reasoning alone may be discarded and retried (without saving the failed
+  reasoning to session history). Cancellation (Esc), context-window overflow recovery by
+  compaction, malformed chain configuration or unknown providers, and ordinary assistant
+  refusals do not trigger or continue fallback.
+- **Route-specific credentials and pools:** each target uses its own protocol adapter, endpoint,
+  credentials, and account pool — its `providers.<id>` settings, `api_key`/`api_key_env` or
+  `api_key_pool_env`, or its Codex `/login` session. Same-provider targets reuse that route's
+  provider and account pool; cross-provider targets never borrow the primary provider's key.
+  Configure each target provider as you would for direct use, and keep credentials in environment
+  variables or logins rather than `provider_fallbacks` (which holds only route selectors).
+- **Same context, tools, and effort go to configured fallbacks:** every configured target
+  receives the same system prompt, conversation history, tool results, tool definitions, and
+  session effort as the primary (with the normal nearest-level rule for effort levels a model
+  lacks). Your code and prompts are therefore shared with every provider in a chain: review each
+  provider's retention, training, and cost terms before listing it — for example the privacy notes
+  under [OpenRouter](#openrouter), [DeepSeek](#deepseek), and
+  [Custom providers](#custom-providers).
+- **Cooldown, resume, and who served what:** after a terminal provider error, a successful
+  fallback stays active through the rest of the user turn and on later turns while the failed
+  primary's cooldown lasts (`Retry-After` or error-specific backoff, with a 5-minute default only
+  when timing or reason is unknown). Hax retries the primary at your next new prompt after that
+  cooldown expires. Fallback entered only because the primary lacked a usable credential is
+  unpinned and has no artificial cooldown: hax rechecks the primary's credential at each next
+  user turn and switches back once a usable credential is available. Compaction runs on the
+  active serving route. Resuming a session (`hax -c` or `--resume`) starts at the configured
+  primary. Your configured primary remains the session's identity, while usage, cost estimates,
+  reasoning provenance, and transcript display reflect the route that actually served each
+  response.
+
 ## Codex
 
 `codex` uses the ChatGPT Codex backend with a ChatGPT subscription login. Run `/login` and pick a

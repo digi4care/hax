@@ -224,9 +224,12 @@ json_t *item_to_json(const struct item *item)
     json_set_optional_string(object, "tool_name", item->tool_name);
     json_set_optional_string(object, "arguments", item->tool_arguments_json);
     json_set_optional_string(object, "output", item->output);
-    if (item->output_hidden_tail)
-        json_object_set_new(object, "output_hidden_tail",
-                            json_integer((json_int_t)item->output_hidden_tail));
+    // CMake Jansson defines json_int_t in generated jansson_config.h;
+    // direct inclusion is not portable.
+    if (item->output_hidden_tail) {
+        json_int_t tail = (json_int_t)item->output_hidden_tail; // NOLINT(misc-include-cleaner)
+        json_object_set_new(object, "output_hidden_tail", json_integer(tail));
+    }
     json_set_optional_string(object, "reasoning_json", item->reasoning_json);
     json_set_optional_string(object, "reasoning_text", item->reasoning_text);
     json_set_optional_string(object, "reasoning_field", item->reasoning_field);

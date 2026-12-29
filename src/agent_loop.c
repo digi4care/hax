@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "agent_loop.h"
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -12,6 +13,7 @@
 #include "item.h"
 #include "model_meta.h"
 #include "provider.h"
+#include "provider_fallback.h"
 #include "session.h"
 #include "tool.h"
 #include "transcript.h"
@@ -24,12 +26,36 @@ void agent_loop_turn_run(struct agent_stream *loop_turn, struct agent_session *s
                          struct provider *provider, const char *session_id, stream_cb observer,
                          void *observer_user, agent_signal_cb poll, void *poll_user)
 {
+    struct route_view route = agent_session_serving_view(session, provider);
     agent_stream_init(loop_turn);
     struct context ctx = agent_session_context(session);
-    ctx.image_input = model_meta_image_input(provider, session->model);
+    ctx.effort = route.effort;
+    ctx.image_input = model_meta_image_input(route.provider, route.model);
     ctx.session_id = session_id;
-    agent_stream_request(loop_turn, provider, &ctx, session->model, observer, observer_user, poll,
-                         poll_user);
+    agent_stream_request(loop_turn, route.provider, &ctx, route.model, observer, observer_user,
+                         poll, poll_user);
+}
+
+/* Fallback may discard a failed turn only when nothing visible reached the user: no
+ * non-whitespace answer text and no tool call, assembled or still pending. Reasoning-only
+ * output is allowed to be discarded with its uncommitted turn state. */
+static int turn_has_visible_output(const struct turn *assembly)
+{
+    if (assembly->n_pending_calls > 0)
+        return 1;
+    for (size_t i = 0; i < assembly->text.len; i++)
+        if (!isspace((unsigned char)assembly->text.data[i]))
+            return 1;
+    for (size_t i = 0; i < assembly->n_items; i++) {
+        const struct item *item = &assembly->items[i];
+        if (item->kind == ITEM_TOOL_CALL)
+            return 1;
+        if (item->kind == ITEM_ASSISTANT_MESSAGE && item->text)
+            for (const char *p = item->text; *p; p++)
+                if (!isspace((unsigned char)*p))
+                    return 1;
+    }
+    return 0;
 }
 
 /* True when the assembly holds assistant text — flushed items or the open buffer. */
@@ -148,9 +174,10 @@ static struct item loop_run_tool(const struct agent_loop_params *params, const s
                                  enum agent_loop_tool_action action)
 {
     const struct agent_loop_hooks *hooks = &params->hooks;
+    struct route_view route = agent_session_serving_view(params->session, params->provider);
     /* Resolved per call, not per session: the answer can change under a runtime /model switch
      * and when an async capability probe lands. */
-    int image_input = model_meta_image_input(params->provider, params->session->model);
+    int image_input = model_meta_image_input(route.provider, route.model);
 
     struct item result;
     if (hooks->tool_call) {
@@ -194,15 +221,17 @@ static void loop_observe_tools(const struct agent_loop_params *params, size_t fr
 /* One usage record per served attempt. An aborted turn keeps only attempts that reported usage;
  * a completed one also records a terminal response the provider left unmeasured. */
 static void loop_add_usage(const struct agent_loop_params *params,
-                           const struct agent_stream *loop_turn, int aborted)
+                           const struct agent_stream *loop_turn, struct route_view route,
+                           int aborted)
 {
     const struct attempt_log *log = &loop_turn->attempts;
     for (size_t i = 0; i < log->count; i++) {
         const struct attempt *attempt = &log->attempts[i];
         if (aborted && !agent_usage_is_reported(&attempt->usage))
             continue;
-        agent_session_add_attempt_usage(params->session, params->provider, attempt,
-                                        ITEM_ORIGIN_NONE);
+        agent_session_add_attempt_usage_for_route(params->session, route.provider, route.model,
+                                                  route.model_label, route.provider_id,
+                                                  route.effort, attempt, ITEM_ORIGIN_NONE);
     }
 }
 
@@ -287,6 +316,10 @@ static void loop_run_active(const struct agent_loop_params *params,
         if (hooks->turn_begin)
             hooks->turn_begin(hooks->user);
 
+        if (agent_interrupt_signal() == AGENT_SIGNAL_NONE)
+            provider_fallback_preflight(session, params->provider);
+        struct route_view turn_route = agent_session_serving_view(session, params->provider);
+
         struct agent_stream loop_turn;
         agent_loop_turn_run(&loop_turn, session, params->provider, session_log_id(params->slog),
                             hooks->observe, hooks->user, hooks->poll, hooks->user);
@@ -297,6 +330,45 @@ static void loop_run_active(const struct agent_loop_params *params,
                 loop_turn.usage.input_tokens + loop_turn.usage.output_tokens;
 
         if (loop_turn.assembly.state == TURN_FAILED) {
+            /* Context overflow compacts on the serving route instead of walking the chain.
+             * Otherwise, once route-local retries/account pools exhausted, advance to the next
+             * configured fallback target before absorbing anything — but only when cancellation
+             * is not requested and nothing visible was emitted. Poll hooks->checkpoint only at
+             * the loop's established checkpoints; consult the process interrupt latch here. */
+            long turn_context_limit = model_meta_context(turn_route.provider, turn_route.model);
+            int rejected_for_size = agent_stream_rejected_for_size(&loop_turn, turn_context_limit);
+            if (!rejected_for_size && agent_interrupt_signal() == AGENT_SIGNAL_NONE &&
+                !turn_has_visible_output(&loop_turn.assembly)) {
+                /* Advance clears session->serving and frees the model/model_label strings
+                 * turn_route borrows when already serving a fallback route; keep owned copies
+                 * so failed EV_RETRY/EV_ERROR attempt usage lands on the failed route. */
+                char *failed_model = turn_route.model ? xstrdup(turn_route.model) : NULL;
+                char *failed_label =
+                    turn_route.model_label ? xstrdup(turn_route.model_label) : NULL;
+                struct route_view failed_route = turn_route;
+                failed_route.model = failed_model;
+                failed_route.model_label = failed_label;
+                int advanced =
+                    provider_fallback_advance_on_error(session, params->provider, &loop_turn);
+                if (advanced) {
+                    /* Discard uncommitted turn state (reasoning-only included) without touching
+                     * history, notes, or tool dispatch; keep billed attempt usage attributed to
+                     * turn_route. The retry reuses the same turn_n (and owes_boundary), and a
+                     * boundary is owed only when failed usage records actually land. */
+                    if (owes_boundary && agent_stream_has_usage(&loop_turn))
+                        agent_session_add_boundary(session);
+                    loop_add_usage(params, &loop_turn, failed_route, 1);
+                    loop_flush(params);
+                    agent_stream_destroy(&loop_turn);
+                    free(failed_model);
+                    free(failed_label);
+                    turn_n--;
+                    continue;
+                }
+                free(failed_model);
+                free(failed_label);
+            }
+
             /* Provider failure wins over a simultaneous frontend cancel: it supplies the
              * diagnostic. The boundary is owed exactly when something lands after it — the
              * partial text repair keeps and/or a billable usage record — so it neither dangles
@@ -310,10 +382,8 @@ static void loop_run_active(const struct agent_loop_params *params,
             result->final_items_from = abort.items_from;
             result->final_items_to = abort.items_to;
             result->abort_marker_placed = abort.marker_placed;
-            loop_add_usage(params, &loop_turn, 1);
+            loop_add_usage(params, &loop_turn, turn_route, 1);
             loop_flush(params);
-            int rejected_for_size = agent_stream_rejected_for_size(
-                &loop_turn, model_meta_context(params->provider, session->model));
             char *error_message = loop_turn.error_message;
             loop_turn.error_message = NULL;
             agent_stream_destroy(&loop_turn);
@@ -359,7 +429,7 @@ static void loop_run_active(const struct agent_loop_params *params,
             result->final_items_from = abort.items_from;
             result->final_items_to = abort.items_to;
             result->abort_marker_placed = abort.marker_placed;
-            loop_add_usage(params, &loop_turn, 1);
+            loop_add_usage(params, &loop_turn, turn_route, 1);
             loop_flush(params);
             agent_stream_destroy(&loop_turn);
             result->outcome = AGENT_LOOP_INTERRUPTED;
@@ -388,7 +458,7 @@ static void loop_run_active(const struct agent_loop_params *params,
             /* A tool-free response completes the user turn — unless the pause pre-empted the
              * request (paused_empty above): an empty cancelled turn is nothing to complete, so
              * pause here and let a resume re-send the request. */
-            loop_add_usage(params, &loop_turn, paused_empty);
+            loop_add_usage(params, &loop_turn, turn_route, paused_empty);
             loop_flush(params);
             agent_stream_destroy(&loop_turn);
             result->outcome = paused_empty ? AGENT_LOOP_PAUSED : AGENT_LOOP_COMPLETE;
@@ -420,7 +490,7 @@ static void loop_run_active(const struct agent_loop_params *params,
         sig = loop_checkpoint(hooks);
         if (sig == AGENT_SIGNAL_ABORT)
             agent_session_mark_interrupt(session);
-        loop_add_usage(params, &loop_turn, 0);
+        loop_add_usage(params, &loop_turn, turn_route, 0);
         loop_flush(params);
         agent_stream_destroy(&loop_turn);
 
@@ -462,8 +532,11 @@ void agent_loop_note_user_turn_begun(void)
 void agent_loop_run(const struct agent_loop_params *params, struct agent_loop_result *result)
 {
     keepawake_acquire();
-    if (!params->continued && !user_turn_begun_by_frontend)
-        provider_begin_user_turn(params->provider);
+    if (!params->continued) {
+        provider_fallback_begin_user_turn(params->session, params->provider);
+        if (!user_turn_begun_by_frontend)
+            provider_begin_user_turn(params->provider);
+    }
     user_turn_begun_by_frontend = 0;
     loop_run_active(params, result);
     keepawake_release();

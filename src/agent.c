@@ -25,6 +25,7 @@
 #include "model_meta.h"
 #include "paste_image.h"
 #include "provider.h"
+#include "provider_fallback.h"
 #include "select.h"
 #include "session.h"
 #include "slash.h"
@@ -114,8 +115,10 @@ static void display_stats_line(struct render_ctx *render, const struct provider 
 {
     struct agent_stats stats;
     agent_stats_collect(session, 0, 0, provider, &stats);
-    if (context_limit <= 0)
-        context_limit = model_meta_context(provider, session->model);
+    if (context_limit <= 0) {
+        struct route_view route = agent_session_serving_view(session, (struct provider *)provider);
+        context_limit = model_meta_context(route.provider, route.model);
+    }
     char segments[AGENT_STATS_MAX_SEGMENTS][AGENT_STATS_SEGMENT_LEN];
     int segment_count =
         agent_format_stats_segments(segments, stats.context_tokens, context_limit, elapsed_ms,
@@ -1284,7 +1287,9 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options)
         }
 
         /* Compact before appending the prompt rather than when a user turn ends: only a send
-         * proves the conversation continues. A failed pass lets the send proceed. */
+         * proves the conversation continues. A failed pass lets the send proceed. The top-level
+         * turn hook runs first so compaction uses whatever route will serve this send. */
+        provider_fallback_begin_user_turn(&session, current_provider);
         if (compact_due(&session, current_provider, line)) {
             agent_compact(&state, NULL, COMPACT_THRESHOLD);
             /* An Esc during compaction stops the send as well: nothing launches after it. A
@@ -1323,7 +1328,8 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options)
         /* A background metadata probe may refine effort before the first request; announce the
          * value that will actually be sent. */
         char *previous_effort = NULL;
-        if (agent_session_resync_effort(&session, current_provider, state.session_log,
+        if (!session.serving.active &&
+            agent_session_resync_effort(&session, current_provider, state.session_log,
                                         &previous_effort)) {
             disp_block_separator(&render.disp);
             ui_note("effort %s → %s · %s", previous_effort ? previous_effort : "(unset)",
