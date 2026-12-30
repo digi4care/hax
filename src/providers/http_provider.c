@@ -313,7 +313,7 @@ static const struct stream_usage *stream_parser_usage(void *ctx)
 static int classify_stream_error(const struct stream_event *event, void *user)
 {
     struct http_stream *stream = user;
-    if (event->kind != EV_ERROR)
+    if (event->kind != EV_PROVIDER_ERROR)
         return stream->callback(event, stream->callback_user);
 
     struct stream_event classified = *event;
@@ -1607,7 +1607,7 @@ static int http_provider_stream(struct provider *base, const struct context *con
     const struct wire *wire = resolve_model_wire(provider, model);
     if (!wire) {
         char *message = xasprintf("model %s needs a protocol hax does not support", model);
-        struct stream_event error = {.kind = EV_ERROR, .u.error = {.message = message}};
+        struct stream_event error = {.kind = EV_PROVIDER_ERROR, .u.error = {.message = message}};
         callback(&error, callback_user);
         free(message);
         return -1;
@@ -1632,7 +1632,7 @@ static int http_provider_stream(struct provider *base, const struct context *con
                               ? provider->auth.ops->unauthorized_message(provider->auth.state)
                               : xstrdup("credentials unavailable");
             struct stream_event error = {
-                .kind = EV_ERROR,
+                .kind = EV_PROVIDER_ERROR,
                 .u.error = {.message = message, .http_status = 401},
             };
             callback(&error, callback_user);

@@ -145,7 +145,7 @@ int stream_retry_run(const struct stream_retry *request, stream_cb callback, voi
                 stranded_usage = request->parser_usage(request->ctx);
             struct api_error_body said = api_error_parse_body(response.error_body);
             struct stream_event error = {
-                .kind = EV_ERROR,
+                .kind = EV_PROVIDER_ERROR,
                 .u.error = {.message = message,
                             .http_status = (int)response.status,
                             .code = said.code,

@@ -211,7 +211,8 @@ static int error_stream(struct provider *provider, const struct context *context
     (void)tick;
     (void)tick_user;
 
-    struct stream_event event = {.kind = EV_ERROR, .u.error = {.message = "scripted failure"}};
+    struct stream_event event = {.kind = EV_PROVIDER_ERROR,
+                                 .u.error = {.message = "scripted failure"}};
     callback(&event, user);
     return -1;
 }

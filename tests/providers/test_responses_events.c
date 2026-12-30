@@ -16,8 +16,8 @@ struct captured_event {
     char *name;
     char *args_delta;
     char *message;
-    char *code;   /* EV_ERROR's */
-    char *detail; /* EV_ERROR's */
+    char *code;   /* EV_PROVIDER_ERROR's */
+    char *detail; /* EV_PROVIDER_ERROR's */
     char *response_id;
     char *served_model;
     int http_status;
@@ -71,7 +71,7 @@ static int capture_event(const struct stream_event *event, void *callback_user)
         if (event->u.done.response.model)
             captured->served_model = strdup(event->u.done.response.model);
         break;
-    case EV_ERROR:
+    case EV_PROVIDER_ERROR:
         captured->message = strdup(event->u.error.message ? event->u.error.message : "");
         captured->code = event->u.error.code ? strdup(event->u.error.code) : NULL;
         captured->detail = event->u.error.detail ? strdup(event->u.error.detail) : NULL;
@@ -305,7 +305,7 @@ static void test_incomplete_with_reason(void)
                           "\"usage\":{\"input_tokens\":500,\"output_tokens\":80,"
                           "\"input_tokens_details\":{\"cached_tokens\":300}}}}");
     EXPECT(fixture.capture.count == 1);
-    EXPECT(fixture.capture.events[0].kind == EV_ERROR);
+    EXPECT(fixture.capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(fixture.capture.events[0].message, "max_output_tokens") != NULL);
     EXPECT_STR_EQ(fixture.capture.events[0].code, "max_output_tokens");
     EXPECT(fixture.capture.events[0].usage.input_tokens == 500);
@@ -320,7 +320,7 @@ static void test_incomplete_without_reason(void)
     fixture_init(&fixture);
     responses_events_feed(&fixture.parser, "{\"type\":\"response.incomplete\"}");
     EXPECT(fixture.capture.count == 1);
-    EXPECT(fixture.capture.events[0].kind == EV_ERROR);
+    EXPECT(fixture.capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(fixture.capture.events[0].message, "unknown") != NULL);
     fixture_free(&fixture);
 }
@@ -332,7 +332,7 @@ static void test_failed_with_message(void)
     responses_events_feed(&fixture.parser, "{\"type\":\"response.failed\",\"response\":"
                                            "{\"error\":{\"message\":\"Bad Request\"}}}");
     EXPECT(fixture.capture.count == 1);
-    EXPECT(fixture.capture.events[0].kind == EV_ERROR);
+    EXPECT(fixture.capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT_STR_EQ(fixture.capture.events[0].message, "Bad Request");
     fixture_free(&fixture);
 }
@@ -365,7 +365,7 @@ static void test_failed_without_message_uses_fallback(void)
     fixture_init(&fixture);
     responses_events_feed(&fixture.parser, "{\"type\":\"response.failed\"}");
     EXPECT(fixture.capture.count == 1);
-    EXPECT(fixture.capture.events[0].kind == EV_ERROR);
+    EXPECT(fixture.capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT_STR_EQ(fixture.capture.events[0].message, "response.failed");
     fixture_free(&fixture);
 }
@@ -380,7 +380,7 @@ static void test_stream_error_event(void)
                           "{\"type\":\"error\",\"code\":\"rate_limit_exceeded\","
                           "\"message\":\"Rate limit reached\",\"sequence_number\":3}");
     EXPECT(fixture.capture.count == 1);
-    EXPECT(fixture.capture.events[0].kind == EV_ERROR);
+    EXPECT(fixture.capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT_STR_EQ(fixture.capture.events[0].message, "Rate limit reached");
     responses_events_finalize(&fixture.parser);
     EXPECT(fixture.capture.count == 1);
@@ -396,7 +396,7 @@ static void test_stream_error_event_nested(void)
                                            "\"type\":\"service_unavailable_error\",\"param\":null,"
                                            "\"code\":\"server_is_overloaded\"}}");
     EXPECT(fixture.capture.count == 1);
-    EXPECT(fixture.capture.events[0].kind == EV_ERROR);
+    EXPECT(fixture.capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT_STR_EQ(fixture.capture.events[0].message, "Our servers are currently overloaded.");
     EXPECT_STR_EQ(fixture.capture.events[0].detail, "Our servers are currently overloaded.");
     EXPECT_STR_EQ(fixture.capture.events[0].code, "server_is_overloaded");
@@ -447,7 +447,7 @@ static void test_completion_after_failure_ignored(void)
     responses_events_feed(&fixture.parser, "{\"type\":\"response.failed\"}");
     responses_events_feed(&fixture.parser, "{\"type\":\"response.completed\"}");
     EXPECT(fixture.capture.count == 1);
-    EXPECT(fixture.capture.events[0].kind == EV_ERROR);
+    EXPECT(fixture.capture.events[0].kind == EV_PROVIDER_ERROR);
     fixture_free(&fixture);
 }
 
@@ -804,7 +804,7 @@ static void test_finalize_without_terminal_emits_error(void)
     responses_events_finalize(&fixture.parser);
     EXPECT(fixture.capture.count == 2);
     EXPECT(fixture.capture.events[0].kind == EV_TEXT_DELTA);
-    EXPECT(fixture.capture.events[1].kind == EV_ERROR);
+    EXPECT(fixture.capture.events[1].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(fixture.capture.events[1].message, "stream ended") != NULL);
     fixture_free(&fixture);
 }

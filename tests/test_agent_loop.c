@@ -82,7 +82,8 @@ static void emit_done(stream_cb cb, void *user, struct stream_usage usage)
 static void emit_error(stream_cb cb, void *user, const char *message,
                        const struct stream_usage *usage)
 {
-    struct stream_event ev = {.kind = EV_ERROR, .u.error = {.message = message, .usage = usage}};
+    struct stream_event ev = {.kind = EV_PROVIDER_ERROR,
+                              .u.error = {.message = message, .usage = usage}};
     cb(&ev, user);
 }
 
@@ -1264,7 +1265,7 @@ static void test_loop_pause_defers_seam_compaction(void)
 }
 
 /* Turn 1 emits a tool call and completes; turn 2 fails before any content
- * but reports billable usage on its EV_ERROR. */
+ * but reports billable usage on its EV_PROVIDER_ERROR. */
 static int chain_then_error_usage_stream(struct provider *p, const struct context *ctx,
                                          const char *model, stream_cb cb, void *user,
                                          http_tick_cb tick, void *tick_user)
@@ -1475,7 +1476,7 @@ static int overflow_stream(struct provider *p, const struct context *ctx, const 
         if (step == 'P')
             emit_text(cb, user, "partial");
         struct stream_event ev = {
-            .kind = EV_ERROR,
+            .kind = EV_PROVIDER_ERROR,
             .u.error = {.message = "context exceeded",
                         .kind = step == 'L' ? API_ERROR_LENGTH_LIMIT : API_ERROR_CONTEXT_OVERFLOW},
         };

@@ -170,6 +170,25 @@ def open_repl(
     return term
 
 
+def shim_ld_preload_env(so: Path) -> dict[str, str]:
+    """LD_PRELOAD env for a test shim. Shared libasan must precede any other LD_PRELOAD entry
+    or ASan aborts before main with 'ASan runtime does not come first in initial library list'."""
+    preload = [str(so)]
+    if sys.platform.startswith("linux"):
+        ldd = subprocess.run(
+            ["ldd", str(harness.hax_binary())],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for line in ldd.stdout.splitlines():
+            if "libasan.so" in line and "=>" in line:
+                libasan = line.split("=>", 1)[1].strip().split()[0]
+                preload.insert(0, libasan)
+                break
+    return {"LD_PRELOAD": ":".join(preload)}
+
+
 def send_turn(term: Any, text: str, reply_marker: str, timeout: float = 20.0) -> None:
     term.record_output()
     term.type(text)

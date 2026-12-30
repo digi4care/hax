@@ -214,7 +214,7 @@ static int render_on_event(const struct stream_event *event, void *user)
     case EV_DONE:
         disp_flush(disp);
         break;
-    case EV_ERROR:
+    case EV_PROVIDER_ERROR:
         break; /* render_loop_error() draws it if the run ends on it */
     }
 

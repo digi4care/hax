@@ -347,7 +347,8 @@ def _banked_usage_fail_scenarios(
     usage2: tuple[int, int],
 ) -> list[dict[str, Any]]:
     """Attempt 1: reasoning + usage then midstream close (EV_RETRY banks usage).
-    Attempt 2: reasoning + usage then SSE error object (terminal EV_ERROR carries usage)."""
+    Attempt 2: reasoning + usage then SSE error object (terminal EV_PROVIDER_ERROR
+    carries usage)."""
     return [
         {
             "type": "raw-sse",
@@ -368,8 +369,8 @@ def _banked_usage_fail_scenarios(
 
 
 def test_banked_usage_retry_and_error_primary_kept_attributed_on_fallback() -> None:
-    """Failed primary banks attempt-1 usage on EV_RETRY and attempt-2 usage on terminal EV_ERROR;
-    both stay on prim/m-a after falling to back1/m-b, no failed CoT lands."""
+    """Failed primary banks attempt-1 usage on EV_RETRY and attempt-2 usage on terminal
+    EV_PROVIDER_ERROR; both stay on prim/m-a after falling to back1/m-b, no failed CoT lands."""
     with TemporaryDirectory() as td, make_fv() as fv:
         home = Path(td)
         fv.set_scenario(
@@ -408,7 +409,7 @@ def test_banked_usage_retry_and_error_primary_kept_attributed_on_fallback() -> N
         )
         harness.expect(
             res.returncode == 0 and "BACKUP_ANSWER_AFTER_BANKED_PRIMARY_FAILURE" in res.stdout,
-            "fallback succeeds after primary EV_RETRY + terminal EV_ERROR failure",
+            "fallback succeeds after primary EV_RETRY + terminal EV_PROVIDER_ERROR failure",
             res,
         )
         harness.expect(
@@ -471,8 +472,8 @@ def test_banked_usage_retry_and_error_primary_kept_attributed_on_fallback() -> N
 
 
 def test_banked_usage_failed_fallback_advances_to_second_backup_attributed() -> None:
-    """A fallback target (back1) that fails after banking EV_RETRY + EV_ERROR usage must also keep
-    those failed attempts attributed to back1/m-b while advancing to back2/m-c."""
+    """A fallback target (back1) that fails after banking EV_RETRY + EV_PROVIDER_ERROR usage
+    must also keep those failed attempts attributed to back1/m-b while advancing to back2/m-c."""
     with TemporaryDirectory() as td, make_fv():
         routes, labels = fb.build_routes(
             [*DEFS, {"id": "back2", "models": ["m-c"], "api_key": "b2-secret"}]

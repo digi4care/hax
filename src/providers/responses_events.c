@@ -57,7 +57,7 @@ void responses_events_free(struct responses_events *events)
 static int event_is_reasoning_seam(enum stream_event_kind kind)
 {
     return kind == EV_TEXT_DELTA || kind == EV_TOOL_CALL_START || kind == EV_REASONING_ITEM ||
-           kind == EV_DONE || kind == EV_ERROR;
+           kind == EV_DONE || kind == EV_PROVIDER_ERROR;
 }
 
 static void emit_event(struct responses_events *events, const struct stream_event *event)
@@ -337,7 +337,7 @@ static void emit_terminal_error(struct responses_events *events, const char *mes
     parse_usage(root, &usage);
     struct stream_response response = response_of(events);
     struct stream_event event = {
-        .kind = EV_ERROR,
+        .kind = EV_PROVIDER_ERROR,
         .u.error = {.message = message,
                     .http_status = 0,
                     .code = code,

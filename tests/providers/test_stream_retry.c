@@ -170,7 +170,7 @@ static int log_event(const struct stream_event *event, void *user)
         if (event->u.retry.usage && event->u.retry.usage->input_tokens > 0)
             log->retry_usage_input += event->u.retry.usage->input_tokens;
         break;
-    case EV_ERROR:
+    case EV_PROVIDER_ERROR:
         log->n_error++;
         log->error_status = event->u.error.http_status;
         snprintf(log->error_code, sizeof(log->error_code), "%s",

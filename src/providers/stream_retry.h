@@ -9,7 +9,7 @@
 #include "transport/sse.h"
 
 /* Drives one provider stream() call to completion: http_sse_post attempts under the shared
- * retry policy, EV_RETRY between attempts, and a terminal EV_ERROR or a finalized parser.
+ * retry policy, EV_RETRY between attempts, and a terminal EV_PROVIDER_ERROR or a finalized parser.
  * Adapters supply the request bytes and the protocol hooks; the loop stays protocol-agnostic. */
 struct stream_retry {
     const char *endpoint;
