@@ -170,10 +170,14 @@ def open_repl(
     return term
 
 
-def shim_ld_preload_env(so: Path) -> dict[str, str]:
-    """LD_PRELOAD env for a test shim. Shared libasan must precede any other LD_PRELOAD entry
-    or ASan aborts before main with 'ASan runtime does not come first in initial library list'."""
-    preload = [str(so)]
+def shim_preload_env(lib: Path) -> dict[str, str]:
+    """Preload env for the test getenv shim (Terminal delivers DYLD_* on hax's exec).
+
+    On Linux with shared libasan, libasan must precede any other LD_PRELOAD entry or ASan aborts
+    before main with 'ASan runtime does not come first in initial library list'."""
+    if sys.platform == "darwin":
+        return {"DYLD_INSERT_LIBRARIES": str(lib)}
+    preload = [str(lib)]
     if sys.platform.startswith("linux"):
         ldd = subprocess.run(
             ["ldd", str(harness.hax_binary())],
@@ -228,36 +232,62 @@ def wait_until(pred: Any, timeout: float = 5.0, desc: str = "condition") -> None
 
 
 def compile_getenv_shim(tmpdir: Path, env_var_name: str, marker_path: Path, secret: str) -> Path:
-    """Test-only LD_PRELOAD shim: getenv(env_var_name) returns secret iff marker_path exists.
+    """Test-only interposing shim: getenv(env_var_name) returns secret iff marker_path exists.
 
-    Lets an external test action make a pool credential usable mid-process without touching
-    production code or process env of hax.
+    Linux/other ELF uses LD_PRELOAD + dlsym(RTLD_NEXT); Darwin uses a .dylib interposed via
+    DYLD_INTERPOSE and DYLD_INSERT_LIBRARIES. Lets an external test action make a pool credential
+    usable mid-process without touching production code or process env of hax.
     """
     src = tmpdir / "getenv_shim.c"
-    so = tmpdir / "getenv_shim.so"
-    src.write_text(
+    defs = (
+        f'#define TARGET_ENV "{env_var_name}"\n'
+        f'#define MARKER_PATH "{marker_path}"\n'
+        f'#define SECRET_VAL "{secret}"\n'
+    )
+    body = (
+        "    if (name && strcmp(name, TARGET_ENV) == 0) {\n"
+        "        if (access(MARKER_PATH, F_OK) == 0) return SECRET_VAL;\n"
+        "        return NULL;\n"
+        "    }\n"
+    )
+    if sys.platform == "darwin":
+        lib = tmpdir / "getenv_shim.dylib"
+        # dyld4 removed DYLD_FORCE_FLAT_NAMESPACE; __DATA,__interpose works with two-level
+        # namespaces and skips the interposer's own image when resolving getenv.
+        code = (
+            "#include <mach-o/dyld-interposing.h>\n"
+            "#include <stdlib.h>\n"
+            "#include <string.h>\n"
+            "#include <unistd.h>\n"
+            + defs
+            + "static char *shim_getenv(const char *name) {\n"
+            + body
+            + "    return getenv(name);\n"
+            + "}\n"
+            + "DYLD_INTERPOSE(shim_getenv, getenv)\n"
+        )
+        src.write_text(code, encoding="utf-8")
+        subprocess.run(["cc", "-dynamiclib", "-o", str(lib), str(src)], check=True, timeout=20)
+        return lib
+    lib = tmpdir / "getenv_shim.so"
+    code = (
         "#define _GNU_SOURCE\n"
         "#include <dlfcn.h>\n"
         "#include <stdlib.h>\n"
         "#include <string.h>\n"
         "#include <unistd.h>\n"
-        f'#define TARGET_ENV "{env_var_name}"\n'
-        f'#define MARKER_PATH "{marker_path}"\n'
-        f'#define SECRET_VAL "{secret}"\n'
-        "char *getenv(const char *name) {\n"
-        "    static char *(*real_getenv)(const char *) = NULL;\n"
-        '    if (!real_getenv) real_getenv = dlsym(RTLD_NEXT, "getenv");\n'
-        "    if (name && strcmp(name, TARGET_ENV) == 0) {\n"
-        "        if (access(MARKER_PATH, F_OK) == 0) return SECRET_VAL;\n"
-        "        return NULL;\n"
-        "    }\n"
-        "    return real_getenv(name);\n"
-        "}\n",
-        encoding="utf-8",
+        + defs
+        + "char *getenv(const char *name) {\n"
+        + "    static char *(*real_getenv)(const char *) = NULL;\n"
+        + '    if (!real_getenv) real_getenv = dlsym(RTLD_NEXT, "getenv");\n'
+        + body
+        + "    return real_getenv(name);\n"
+        + "}\n"
     )
-    cmd = ["cc", "-shared", "-fPIC", "-o", str(so), str(src)]
+    src.write_text(code, encoding="utf-8")
+    cmd = ["cc", "-shared", "-fPIC", "-o", str(lib), str(src)]
     # libdl is merged into libc on OpenBSD/macOS (and glibc >= 2.34); -ldl is absent there.
-    if sys.platform not in ("darwin",) and not sys.platform.startswith("openbsd"):
+    if not sys.platform.startswith("openbsd"):
         cmd.append("-ldl")
     subprocess.run(cmd, check=True, timeout=20)
-    return so
+    return lib

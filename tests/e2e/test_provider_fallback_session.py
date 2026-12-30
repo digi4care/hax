@@ -151,7 +151,7 @@ def test_unpinned_preflight_recovers_to_primary_when_credential_usable() -> None
                 ],
             )
             cfg = fb.base_config(fv, defs, "prim", "m-a", {"prim/m-a": ["back1/m-b"]})
-            extra_env = fb.shim_ld_preload_env(so)
+            extra_env = fb.shim_preload_env(so)
             term = fb.open_repl(home, home / "wd", cfg, extra_env=extra_env)
             try:
                 fb.send_turn(term, "first preflight", "UNPINNED_BACKUP_TURN_ONE")
