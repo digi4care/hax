@@ -24,8 +24,9 @@ struct loopback {
     int hold;                                     /* reply only after loopback_release */
     char requests[LOOPBACK_MAX_REQUESTS][LOOPBACK_REQUEST_CAPACITY]; /* headers and body */
     _Atomic int accepted;                                            /* connections accepted */
-    _Atomic int served;   /* replies fully written and closed */
-    _Atomic int released; /* set by loopback_release */
+    _Atomic int request_read; /* request fully read into requests[] */
+    _Atomic int served;       /* replies fully written and closed */
+    _Atomic int released;     /* set by loopback_release */
 
     /* Internal to the server. */
     int listener_fd;

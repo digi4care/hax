@@ -85,9 +85,12 @@ def hermetic_env(home: Path) -> dict[str, str]:
         for key, value in os.environ.items()
         if not key.startswith(("HAX_", "XDG_"))
         and not key.endswith("_API_KEY")
-        and key not in ("PAGER", "LESS")
+        and key not in ("PAGER", "LESS", "TERM", "NO_COLOR", "COLORTERM")
     }
     env["HOME"] = str(home)
+    env["TERM"] = "xterm-256color"
+    # Keep color output deterministic; do not inherit host color-disable flags.
+    env.pop("NO_COLOR", None)
     # Never fork real power-management helpers (caffeinate / systemd-inhibit).
     env["HAX_KEEP_AWAKE"] = "0"
     # Requests beyond the loopback fake endpoints fail at once.
