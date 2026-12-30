@@ -720,6 +720,7 @@ static void test_ac2_refresh_conflicting_email_preserves_identity(void)
     json_t *acct = json_pack("{s:s,s:s,s:s,s:s}", "account_id", "acct-A", "access_token", "at-old",
                              "refresh_token", "rt-old", "id_token", id_old);
     json_t *entry = codex_accounts_entry_upsert(NULL, acct);
+    json_decref(acct);
     json_object_set_new(entry, "active_account_id", json_string(key_a));
     const char *id_before =
         json_string_value(json_object_get(codex_accounts_entry_find(entry, key_a), "id_token"));
@@ -867,11 +868,11 @@ static void test_ac5_login_residuals2(void)
     const char *row_at = json_string_value(json_object_get(row, "access_token"));
     json_t *stored_tok = json_object_get(entry, "active_account_id");
     (void)stored_tok;
-    json_decref(entry);
 
     struct codex_auth cur = {0};
     cur.source = CODEX_AUTH_SOURCE_HAX;
     cur.access_token = xstrdup(row_at);
+    json_decref(entry);
     cur.refresh_token = xstrdup("rt-current-original");
     cur.account_id = xstrdup("R1");
     cur.email = xstrdup("r@example.com");
@@ -1246,7 +1247,7 @@ static void test_ac5_login_post_residuals(void)
 
     ac5_mock_paths("{\"/oauth/token\":{\"status\":200}}");
     json_t *r_ok = json_pack("{s:i, s:s}", "status", 200, "body", "{\"access_token\":\"x\"}");
-    (void)r_ok;
+    json_decref(r_ok);
     char *rb_ok = xasprintf("{\"access_token\":\"%s\",\"refresh_token\":\"rt-2\"}", ok_at);
     json_t *resp = json_pack("{s:i, s:s}", "status", 200, "body", rb_ok);
     json_t *po = json_object();
@@ -1447,8 +1448,8 @@ static void test_codex_login_pure_parser_apply_and_poll_edges(void)
         "{\"exp\":1900000000,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"A1\"}}");
     char *body_ok = xasprintf(
         "{\"access_token\":\"%s\",\"refresh_token\":\"rt1\",\"id_token\":\"%s\"}", at_jwt, at_jwt);
-    EXPECT(codex_login_entry_from_exchange(body_ok) != NULL); /* leak-free check below */
     json_t *tmp_e = codex_login_entry_from_exchange(body_ok);
+    EXPECT(tmp_e != NULL);
     json_decref(tmp_e);
     free(body_ok);
     char *body_no_rt = xasprintf("{\"access_token\":\"%s\",\"id_token\":\"%s\"}", at_jwt, at_jwt);

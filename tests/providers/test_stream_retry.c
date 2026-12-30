@@ -215,6 +215,8 @@ static int custom_failover_always(void *ctx, const struct http_quota_evidence *e
 static int tick_abort_after_headers(void *user)
 {
     struct loopback *server = user;
+    if (!atomic_load(&server->request_read))
+        return 0;
     return server->requests[0][0] && strstr(server->requests[0], "\r\n\r\n") != NULL;
 }
 

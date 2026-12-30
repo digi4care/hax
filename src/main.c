@@ -13,6 +13,7 @@
 #include "md_cli.h"
 #include "oneshot.h"
 #include "provider.h"
+#include "provider_fallback.h"
 #include "select.h"
 #include "session.h"
 #include "session_prune.h"
@@ -260,6 +261,7 @@ int main(int argc, char **argv)
 
 cleanup_provider:
     /* Providers must join background work before global libcurl teardown. */
+    provider_fallback_shutdown();
     if (provider)
         provider->destroy(provider);
 cleanup_curl:

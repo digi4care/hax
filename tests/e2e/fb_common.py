@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -61,7 +62,7 @@ def base_config(
     defs: list[dict[str, Any]],
     primary: str,
     model: str,
-    fallbacks: dict[str, list[str]] | None = None,
+    fallbacks: dict[str, list[str]] | dict[str, list[str | int]] | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
     cfg: dict[str, Any] = {
@@ -80,7 +81,8 @@ def chat_posts(fv: FakeVendors, route_id: str | None = None) -> list[dict[str, A
     out = [
         p
         for p in fv.requests
-        if str(p.get("path", "")).endswith("/chat/completions") and p.get("method", "POST") == "POST"
+        if str(p.get("path", "")).endswith("/chat/completions")
+        and p.get("method", "POST") == "POST"
     ]
     if route_id is not None:
         out = [p for p in out if p.get("route_id") == route_id]
@@ -127,7 +129,9 @@ def run_hax(
         args.append(f"--resume={resume}")
     args += ["-p", prompt]
     workdir.mkdir(parents=True, exist_ok=True)
-    return subprocess.run(args, env=env, cwd=workdir, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(
+        args, env=env, cwd=workdir, capture_output=True, text=True, timeout=timeout, check=False
+    )
 
 
 def open_repl(
@@ -189,7 +193,9 @@ def session_paths(home: Path) -> list[Path]:
 
 
 def read_session(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    lines = [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
     return lines[0], lines[1:]
 
 
@@ -216,12 +222,12 @@ def compile_getenv_shim(tmpdir: Path, env_var_name: str, marker_path: Path, secr
         "#include <stdlib.h>\n"
         "#include <string.h>\n"
         "#include <unistd.h>\n"
-        f"#define TARGET_ENV \"{env_var_name}\"\n"
-        f"#define MARKER_PATH \"{marker_path}\"\n"
-        f"#define SECRET_VAL \"{secret}\"\n"
+        f'#define TARGET_ENV "{env_var_name}"\n'
+        f'#define MARKER_PATH "{marker_path}"\n'
+        f'#define SECRET_VAL "{secret}"\n'
         "char *getenv(const char *name) {\n"
         "    static char *(*real_getenv)(const char *) = NULL;\n"
-        "    if (!real_getenv) real_getenv = dlsym(RTLD_NEXT, \"getenv\");\n"
+        '    if (!real_getenv) real_getenv = dlsym(RTLD_NEXT, "getenv");\n'
         "    if (name && strcmp(name, TARGET_ENV) == 0) {\n"
         "        if (access(MARKER_PATH, F_OK) == 0) return SECRET_VAL;\n"
         "        return NULL;\n"
@@ -230,5 +236,9 @@ def compile_getenv_shim(tmpdir: Path, env_var_name: str, marker_path: Path, secr
         "}\n",
         encoding="utf-8",
     )
-    subprocess.run(["cc", "-shared", "-fPIC", "-o", str(so), str(src), "-ldl"], check=True, timeout=20)
+    cmd = ["cc", "-shared", "-fPIC", "-o", str(so), str(src)]
+    # libdl is merged into libc on OpenBSD/macOS (and glibc >= 2.34); -ldl is absent there.
+    if sys.platform not in ("darwin",) and not sys.platform.startswith("openbsd"):
+        cmd.append("-ldl")
+    subprocess.run(cmd, check=True, timeout=20)
     return so

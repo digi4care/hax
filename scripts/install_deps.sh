@@ -10,8 +10,9 @@ usage() {
 }
 
 # The default adds optional tools hax uses when available (fzf, for @file completion). `tests`
-# adds what the test suite drives: tmux for the interactive scenarios and git for recording
-# repository state. `ci` is `tests` without the optional tools; `lint` adds the lint toolchain.
+# adds what the test suite drives: tmux for the interactive scenarios, git for recording
+# repository state, and openssl for generating TLS fixture certificates. `ci` is `tests` without
+# the optional tools; `lint` adds the lint toolchain.
 extras=1
 tests=
 lint=
@@ -100,12 +101,12 @@ case "$ID ${ID_LIKE:-}" in
     as_root apt-get update
     as_root apt-get install $assume_yes --no-install-recommends \
         build-essential libcurl4-openssl-dev libjansson-dev \
-        meson ninja-build pkg-config python3 ${tests:+tmux git} ${extras:+fzf} \
+        meson ninja-build pkg-config python3 ${tests:+tmux git openssl} ${extras:+fzf} \
         ${lint:+clang-format clang-tidy}
     ;;
 *fedora* | *rhel* | *centos*)
     as_root dnf install $assume_yes gcc make libcurl-devel jansson-devel \
-        meson ninja-build pkgconf-pkg-config python3 ${tests:+tmux git} \
+        meson ninja-build pkgconf-pkg-config python3 ${tests:+tmux git openssl} \
         ${lint:+clang-tools-extra} || {
         printf '%s\n' 'hint: RHEL-family systems may need the CRB and EPEL repositories enabled' >&2
         exit 1
@@ -119,12 +120,12 @@ case "$ID ${ID_LIKE:-}" in
     ;;
 *suse*)
     as_root zypper install $assume_yes gcc make libcurl-devel libjansson-devel \
-        meson ninja pkgconf-pkg-config python3 ${tests:+tmux git} ${extras:+fzf} \
+        meson ninja pkgconf-pkg-config python3 ${tests:+tmux git openssl} ${extras:+fzf} \
         ${lint:+clang-tools}
     ;;
 *arch*)
     arch_pkgs="gcc make curl jansson meson ninja pkgconf python"
-    arch_pkgs="$arch_pkgs ${tests:+tmux git} ${extras:+fzf} ${lint:+clang ruff ty}"
+    arch_pkgs="$arch_pkgs ${tests:+tmux git openssl} ${extras:+fzf} ${lint:+clang ruff ty}"
     # A disposable container gets the full sync-and-upgrade (a bare -Sy risks a partial
     # upgrade), on the workflow's explicit opt-in: `CI` alone also describes self-hosted
     # runners. Elsewhere syncing stays the machine owner's decision.
@@ -142,7 +143,7 @@ case "$ID ${ID_LIKE:-}" in
 *alpine*)
     reject_lint Alpine
     as_root apk add --no-cache \
-        build-base meson samurai curl-dev jansson-dev python3 ${tests:+tmux git} ${extras:+fzf}
+        build-base meson samurai curl-dev jansson-dev python3 ${tests:+tmux git openssl} ${extras:+fzf}
     ;;
 *)
     printf "error: unsupported platform '%s'; see README.md for dependencies\n" "$ID" >&2

@@ -85,12 +85,22 @@ def hermetic_env(home: Path) -> dict[str, str]:
         for key, value in os.environ.items()
         if not key.startswith(("HAX_", "XDG_"))
         and not key.endswith("_API_KEY")
-        and key not in ("PAGER", "LESS", "NO_COLOR", "TERM", "COLORTERM", "COLORFGBG",
-                        "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE")
+        and key
+        not in (
+            "PAGER",
+            "LESS",
+            "NO_COLOR",
+            "TERM",
+            "COLORTERM",
+            "COLORFGBG",
+            "FORCE_COLOR",
+            "CLICOLOR",
+            "CLICOLOR_FORCE",
+        )
     }
     env["HOME"] = str(home)
     # PTY/tmux scenarios get a deterministic terminal color context; pipe runs without a PTY may
-    # remain colorless, so this does not set a global/default TERM or change pipe-run theme behavior.
+    # remain colorless, so this does not set a global/default TERM or change pipe-run theme.
     env.setdefault("COLORTERM", "truecolor")
     # Never fork real power-management helpers (caffeinate / systemd-inhibit).
     env["HAX_KEEP_AWAKE"] = "0"
@@ -590,6 +600,33 @@ class Terminal:
         _, stopped = self._poll(lambda screen, _: text in screen, timeout)
         if stopped:
             self._fail(f"{text!r} never appeared on screen: {stopped}")
+
+    def wait_for_input(self, timeout: float = 10) -> None:
+        """Wait until hax has returned to its interactive input prompt: cursor shown on a
+        REPL prompt row with the screen unchanged for _SETTLE_S."""
+
+        deadline = time.monotonic() + timeout
+        previous, unchanged_since = None, time.monotonic()
+        while True:
+            pane = self._pane()
+            screen = self.screen()
+            rows = screen.split("\n")
+            waiting = (
+                not pane.dead
+                and pane.cursor_shown
+                and 0 <= pane.cursor_row < len(rows)
+                and rows[pane.cursor_row].lstrip().startswith("❯")
+            )
+            now = time.monotonic()
+            if screen != previous:
+                previous, unchanged_since = screen, now
+            if waiting and now - unchanged_since >= _SETTLE_S:
+                return
+            if pane.dead:
+                self._fail(f"hax exited while waiting for input: status {pane.status}")
+            if now > deadline:
+                self._fail(f"input prompt never became ready: pane={pane!r} screen={screen!r}")
+            time.sleep(0.05)
 
     def expect_screen(self, expected: str, timeout: float = 10) -> None:
         """Wait until the visible rows equal `expected`, an indented block written as the terminal

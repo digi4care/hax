@@ -38,6 +38,8 @@ static struct {
         struct provider *provider;
     } instances[PROVIDER_CACHE_MAX];
     size_t n_instances;
+    struct provider **overflow; /* owned instances constructed past PROVIDER_CACHE_MAX */
+    size_t n_overflow;
 
     struct primary_cooldown cooldowns[COOLDOWN_TABLE_MAX];
     size_t n_cooldowns;
@@ -287,7 +289,8 @@ static int resolve_chain(const struct agent_session *session, const char *primar
 
 /* Return a shared instance for `def` on `target_pid`, reusing `primary` for same-provider
  * targets so its credential pool and account state carry over. Other targets are constructed
- * once unwarmed and cached by canonical provider id (never touching /accounts selection). */
+ * once unwarmed and cached by canonical provider id (never touching /accounts selection);
+ * instances past PROVIDER_CACHE_MAX are kept in `overflow` so shutdown still destroys them. */
 static struct provider *candidate_instance(const char *target_pid, const struct provider_def *def,
                                            const char *primary_pid, struct provider *primary)
 {
@@ -300,10 +303,14 @@ static struct provider *candidate_instance(const char *target_pid, const struct 
     }
 
     struct provider *created = provider_construct_unwarmed(def);
-    if (!created || fallback_state.n_instances >= PROVIDER_CACHE_MAX) {
-        if (created)
-            return created; /* process-lifetime provider even on cache overflow */
+    if (!created)
         return NULL;
+    if (fallback_state.n_instances >= PROVIDER_CACHE_MAX) {
+        size_t overflow_slot = fallback_state.n_overflow++;
+        fallback_state.overflow = xrealloc(fallback_state.overflow,
+                                           (overflow_slot + 1) * sizeof(*fallback_state.overflow));
+        fallback_state.overflow[overflow_slot] = created;
+        return created;
     }
     size_t slot = fallback_state.n_instances++;
     fallback_state.instances[slot].provider_id = xstrdup(target_pid);
@@ -426,4 +433,31 @@ int provider_fallback_advance_on_error(struct agent_session *session, struct pro
     }
     free_chain(targets, count);
     return selected;
+}
+
+void provider_fallback_shutdown(void)
+{
+    /* Each fallback instance is owned solely by this cache (never `primary`, which main
+     * destroys itself), so every entry here is destroyed exactly once. */
+    for (size_t i = 0; i < fallback_state.n_instances; i++) {
+        fallback_state.instances[i].provider->destroy(fallback_state.instances[i].provider);
+        fallback_state.instances[i].provider = NULL;
+        free(fallback_state.instances[i].provider_id);
+        fallback_state.instances[i].provider_id = NULL;
+    }
+    fallback_state.n_instances = 0;
+
+    for (size_t i = 0; i < fallback_state.n_overflow; i++)
+        fallback_state.overflow[i]->destroy(fallback_state.overflow[i]);
+    free(fallback_state.overflow);
+    fallback_state.overflow = NULL;
+    fallback_state.n_overflow = 0;
+
+    for (size_t i = 0; i < fallback_state.n_cooldowns; i++) {
+        free(fallback_state.cooldowns[i].key);
+        fallback_state.cooldowns[i].key = NULL;
+        fallback_state.cooldowns[i].until_ms = 0;
+    }
+    fallback_state.n_cooldowns = 0;
+    fallback_state.next_replace = 0;
 }
