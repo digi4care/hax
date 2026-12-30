@@ -2,7 +2,7 @@
 #
 # Provides the toolchain needed to build and test hax in a bind-mounted checkout:
 # C compiler/make, libcurl + jansson dev headers, meson, ninja, pkg-config,
-# Python, tmux, and git (the scripts/install_deps.sh "ci" dependency set).
+# Python, tmux, git, and openssl (the scripts/install_deps.sh "ci" dependency set).
 #
 # No source or secrets are copied into the image; the repository is mounted at
 # runtime by scripts/docker-dev.sh.
@@ -20,6 +20,7 @@ RUN apt-get update \
         libjansson-dev \
         meson \
         ninja-build \
+        openssl \
         pkg-config \
         python3 \
         tmux \

@@ -2424,6 +2424,8 @@ static void test_accounts_strategy_load_rejections(void)
         char *text = json_dumps(doc, JSON_COMPACT);
         test_accounts_strategy_rejection_case(text, rendered[i], "accounts.strategy");
         free(text);
+        json_decref(doc);
+        json_decref(non_strings[i]);
     }
 
     /* Route override rejects invalid values with route-specific key in warning. */

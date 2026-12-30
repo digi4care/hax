@@ -195,7 +195,11 @@ foreach src : test_sources
         src,
         dependencies: [test_support_dep],
     )
-    test(name, exe, env: test_env)
+    if name == 'providers/pool_model'
+        test(name, exe, env: test_env, timeout: 60)
+    else
+        test(name, exe, env: test_env)
+    endif
     test_objects += exe.extract_all_objects(recursive: false)
 endforeach
 

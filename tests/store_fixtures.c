@@ -284,7 +284,18 @@ int store_fixtures_inject_write_fault(void)
 
     /* Root fallback: a directory at the lock path makes store_lock's open() fail EISDIR. */
     char *lock_path = xasprintf("%s.lock", path);
+    struct stat lst;
+    if (stat(lock_path, &lst) == 0 && !S_ISDIR(lst.st_mode))
+        unlink(lock_path);
     if (mkdir(lock_path, 0755) != 0 && errno != EEXIST) {
+        free(lock_path);
+        free(parent);
+        free(path);
+        g_fault_mode = 0;
+        return -1;
+    }
+    /* Ensure the path is actually a directory (not a stale regular file). */
+    if (stat(lock_path, &lst) != 0 || !S_ISDIR(lst.st_mode)) {
         free(lock_path);
         free(parent);
         free(path);

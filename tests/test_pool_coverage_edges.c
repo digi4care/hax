@@ -1176,6 +1176,8 @@ static void test_codex_entry_upsert_edges(void)
     }
     json_decref(in);
     json_decref(acc);
+    free(jwt_old);
+    free(jwt_new);
 
     /* Email-less upsert merging into one existing bare-id row by account_id; L475 email string
      * non-empty and L475 other fields present; second row different account_id skips strcmp==0. */
@@ -1550,7 +1552,14 @@ static void test_cred_store_path_and_lock_failures(void)
     char *ro_parent = xasprintf("%s/ro_parent", state_dir);
     EXPECT(mkdir(ro_parent, 0700) == 0);
     setenv("XDG_STATE_HOME", ro_parent, 1);
-    EXPECT(chmod(ro_parent, 0555) == 0);
+    if (geteuid() == 0) {
+        rmdir(ro_parent);
+        int _ro_fd = open(ro_parent, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (_ro_fd >= 0)
+            close(_ro_fd);
+    } else {
+        EXPECT(chmod(ro_parent, 0555) == 0);
+    }
     json_t *ro_val = json_pack("{s:s}", "k", "v");
     EXPECT(cred_store_set("codex", ro_val) == -1);
     json_decref(ro_val);
@@ -1561,7 +1570,10 @@ static void test_cred_store_path_and_lock_failures(void)
     int ro_calls = 0;
     EXPECT(cred_store_update("codex", cb_keep, &ro_calls) == -1);
     EXPECT(ro_calls == 0);
-    EXPECT(chmod(ro_parent, 0700) == 0);
+    if (geteuid() == 0)
+        unlink(ro_parent);
+    else
+        EXPECT(chmod(ro_parent, 0700) == 0);
     free(ro_parent);
     setenv("XDG_STATE_HOME", state_dir, 1);
 
@@ -1635,15 +1647,16 @@ static void test_cred_store_corrupt_and_serialize_failures(void)
     EXPECT(after != NULL && disk != NULL && strcmp(after, disk) == 0);
     free(after);
 
-    /* save_root write failure (directory 0555, lock file already exists and openable). */
+    /* save_root write failure via test-owned write-fault helper. */
+    /* delete absent never persists, so verify it while the store is readable. */
+    EXPECT(cred_store_delete("absent") == 0);
     char *hax_dir = xasprintf("%s/hax", state_dir);
-    EXPECT(chmod(hax_dir, 0555) == 0);
+    EXPECT(store_fixtures_inject_write_fault() == 0);
     json_t *wval = json_pack("{s:s}", "v", "new");
     EXPECT(cred_store_set("codex", wval) == -1);
     json_decref(wval);
-    /* delete returns 1-or-0-or-(-1): remove absent key never calls save_root -> returns 0;
+    /* delete returns 1-or-0-or-(-1): remove absent key already verified before fault injection;
      * remove EXISTING codex key must attempt save_root and fail with -1. */
-    EXPECT(cred_store_delete("absent") == 0);
     EXPECT(cred_store_delete("codex") == -1);
     json_t *take_out = NULL;
     EXPECT(cred_store_take("codex", &take_out) == -1);
@@ -1654,7 +1667,7 @@ static void test_cred_store_corrupt_and_serialize_failures(void)
     json_decref(tmpl);
     EXPECT(cred_store_update("codex", cb_remove, NULL) == -1); /* REMOVE save_root failure L209 */
 
-    EXPECT(chmod(hax_dir, 0700) == 0);
+    store_fixtures_clear_write_fault();
     after = fs_read_file(auth_path, NULL);
     EXPECT(after != NULL && disk != NULL && strcmp(after, disk) == 0);
     free(after);

@@ -2060,8 +2060,16 @@ static void test_ac5_session_recipes(void)
     (void)src.ops->set_preferred(src.state, keys[0]);
     (void)src.ops->set_preferred(src.state, keys[1]);
     (void)src.ops->set_preferred(src.state, "W_rb");
+    free(ok_body);
+    free(fresh_jwt);
+    free(fresh_claims);
     close_codex_source(&src);
     stop_https_token_mock();
+
+    for (int i = 0; i < 2; i++) {
+        free(keys[i]);
+        keys[i] = NULL;
+    }
 
     /* 4. Hard-pinned REJECTED recover -> relogin_rejected -> error_message(L716)
      * + begin_user_turn pin gate. */
@@ -2081,6 +2089,11 @@ static void test_ac5_session_recipes(void)
     }
     close_codex_source(&psrc);
     stop_https_token_mock();
+
+    for (int i = 0; i < 2; i++) {
+        free(keys[i]);
+        keys[i] = NULL;
+    }
 
     /* 5. Transient 503 refresh during recover -> refresh_transient=1 -> unauthorized_message L980
      * true ternary arm (CODEX_TOKEN_REFRESH_FAILED). */
@@ -2434,12 +2447,12 @@ static void test_ac5_struct_residuals_d(void)
     seed_pool(em2_real, id_ab2, 2, 3600, NULL);
     struct http_auth_source s = open_codex_source();
     struct codex_auth_session_view *v = view_of(&s);
-    v->pool.count = 0;
+    codex_account_pool_free(&v->pool);
     s.ops->begin_user_turn(s.state);
     EXPECT(s.ops->set_preferred(s.state, NULL) == PROVIDER_PREFERRED_OK);
     EXPECT(v->pool.count == 2);
     cred_store_delete("codex");
-    v->pool.count = 0;
+    codex_account_pool_free(&v->pool);
     EXPECT(s.ops->set_preferred(s.state, NULL) == PROVIDER_PREFERRED_OK);
     close_codex_source(&s);
 
@@ -2555,15 +2568,13 @@ static void test_ac5_struct_residuals_d(void)
     seed_pool(em2_real, id_ab2, 2, 3600, NULL);
     s = open_codex_source();
     v = view_of(&s);
-    size_t saved_count = v->pool.count;
     v->auth_refreshed_stream = 1;
     v->auth.source = CODEX_AUTH_SOURCE_CODEX_CLI;
     EXPECT(s.ops->failover(s.state, &ev401, NULL, NULL) == 0);
     v->auth.source = CODEX_AUTH_SOURCE_HAX;
-    v->pool.count = 0;
+    codex_account_pool_free(&v->pool);
     EXPECT(s.ops->failover(s.state, &ev401, NULL, NULL) == 0);
     EXPECT(s.ops->failover(s.state, &ev429, NULL, NULL) == 0);
-    v->pool.count = saved_count;
     close_codex_source(&s);
 
     /* D7: recover DEAD canonical fallback adoption (L928 OK, L929-934 all arms):
@@ -2711,7 +2722,7 @@ static void test_ac5_edges_f(void)
     json_decref(empty_pool);
 
     /* Store {"accounts": []} -> load_session_pool fails -> pool.count stays 0 -> VLA 0 arm. */
-    v->pool.count = 0;
+    codex_account_pool_free(&v->pool);
     (void)s.ops->set_preferred(s.state, "bare_f5_vla_zero");
 
     /* Force CLI source with account_id == NULL -> L313 12->23. */
@@ -2719,7 +2730,7 @@ static void test_ac5_edges_f(void)
     char *saved_acct = v->auth.account_id;
     v->auth.source = CODEX_AUTH_SOURCE_CODEX_CLI;
     v->auth.account_id = NULL;
-    v->pool.count = 0;
+    codex_account_pool_free(&v->pool);
     (void)s.ops->set_preferred(s.state, NULL);
     v->auth.account_id = saved_acct;
 

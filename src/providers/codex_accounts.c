@@ -377,49 +377,80 @@ json_t *codex_accounts_entry_find(json_t *entry, const char *account_id)
     return key_match || (id && strcmp(id, account_id) == 0) ? entry : NULL;
 }
 
+/* json_object_set_new steals its value argument on failure as well as success. */
+static int set_json_string(json_t *object, const char *key, const char *value)
+{
+    json_t *str = json_string(value);
+    if (!str)
+        return -1;
+    return json_object_set_new(object, key, str);
+}
+
 void codex_accounts_entry_migrate(json_t *entry)
 {
     if (!entry || json_is_array(json_object_get(entry, "accounts")))
         return;
 
     const char *legacy_id = json_string_value(json_object_get(entry, "account_id"));
+    int has_legacy = legacy_id && *legacy_id;
     json_t *array = json_array();
-    if (legacy_id && *legacy_id) {
+    if (!array)
+        return;
+
+    char *active_key = NULL;
+    if (has_legacy) {
         json_t *account = json_object();
         static const char *const FIELDS[] = {"account_id", "access_token", "refresh_token",
                                              "id_token"};
+        if (!account)
+            goto fail;
         for (size_t i = 0; i < sizeof(FIELDS) / sizeof(FIELDS[0]); i++) {
             json_t *value = json_object_get(entry, FIELDS[i]);
-            if (value)
-                json_object_set(account, FIELDS[i], value);
+            if (value && json_object_set(account, FIELDS[i], value) != 0) {
+                json_decref(account);
+                goto fail;
+            }
         }
-        json_array_append_new(array, account);
-        char *key = codex_accounts_object_pool_key(account);
-        if (key)
-            json_object_set_new(entry, "active_account_id", json_string(key));
-        free(key);
-    } else {
-        json_object_del(entry, "active_account_id");
+        active_key = codex_accounts_object_pool_key(account);
+        if (json_array_append_new(array, account) != 0) {
+            free(active_key);
+            goto fail;
+        }
     }
+    /* Install "accounts" before dropping legacy fields so OOM never loses credentials. */
+    if (active_key && set_json_string(entry, "active_account_id", active_key) != 0) {
+        free(active_key);
+        goto fail;
+    }
+    free(active_key);
+    if (json_object_set_new(entry, "accounts", array) != 0)
+        return;
+    if (!has_legacy)
+        json_object_del(entry, "active_account_id");
     static const char *const FIELDS[] = {"account_id", "access_token", "refresh_token", "id_token"};
     for (size_t i = 0; i < sizeof(FIELDS) / sizeof(FIELDS[0]); i++)
         json_object_del(entry, FIELDS[i]);
-    json_object_set_new(entry, "accounts", array);
+    return;
+
+fail:
+    json_decref(array);
 }
 
 json_t *codex_accounts_entry_upsert(json_t *entry, const json_t *account)
 {
+    char *pool_key = NULL;
     json_t *result = entry ? json_deep_copy(entry) : json_object();
     if (!result)
         return NULL;
     codex_accounts_entry_migrate(result);
 
-    char *pool_key = codex_accounts_object_pool_key(account);
-    if (!pool_key) {
-        json_decref(result);
-        return NULL;
-    }
     json_t *array = json_object_get(result, "accounts");
+    if (!json_is_array(array))
+        goto fail;
+
+    pool_key = codex_accounts_object_pool_key(account);
+    if (!pool_key)
+        goto fail;
     for (size_t i = json_array_size(array); i > 0; i--) {
         json_t *item = json_array_get(array, i - 1);
         const char *item_id = json_string_value(json_object_get(item, "account_id"));
@@ -461,9 +492,7 @@ json_t *codex_accounts_entry_upsert(json_t *entry, const json_t *account)
         } else if (bare_count > 1) {
             /* Multi-user workspace: two users share account_id but lack an email key on this
              * upsert — never overwrite an arbitrary user's tokens or active_account_id. */
-            free(pool_key);
-            json_decref(result);
-            return NULL;
+            goto fail;
         }
     }
     if (existing && via_bare_match) {
@@ -486,14 +515,17 @@ json_t *codex_accounts_entry_upsert(json_t *entry, const json_t *account)
     }
     if (!existing) {
         existing = json_object();
-        json_array_append_new(array, existing);
+        if (!existing)
+            goto fail;
+        if (json_array_append_new(array, existing) != 0)
+            goto fail;
     }
 
     static const char *const FIELDS[] = {"account_id", "access_token", "refresh_token", "email"};
     for (size_t i = 0; i < sizeof(FIELDS) / sizeof(FIELDS[0]); i++) {
         const char *value = json_string_value(json_object_get(account, FIELDS[i]));
-        if (value && *value)
-            json_object_set_new(existing, FIELDS[i], json_string(value));
+        if (value && *value && set_json_string(existing, FIELDS[i], value) != 0)
+            goto fail;
     }
     /* Pool identity derives from the email claim inside id_token: never replace an
      * email-bearing id_token with an email-less one (that would re-key the row to bare
@@ -503,20 +535,30 @@ json_t *codex_accounts_entry_upsert(json_t *entry, const json_t *account)
         const char *cur_id_token = json_string_value(json_object_get(existing, "id_token"));
         char *cur_email = cur_id_token ? codex_jwt_email(cur_id_token) : NULL;
         char *in_email = codex_jwt_email(in_id_token);
+        int token_ok = 1;
         if (in_email && (!cur_email || strcmp(cur_email, in_email) == 0))
-            json_object_set_new(existing, "id_token", json_string(in_id_token));
+            token_ok = set_json_string(existing, "id_token", in_id_token) == 0;
         free(cur_email);
         free(in_email);
+        if (!token_ok)
+            goto fail;
     }
     /* A fresh login (or token upsert) restores a previously rejected account. */
     json_object_del(existing, "needs_relogin");
     char *final_key = codex_accounts_object_pool_key(existing);
     if (!final_key)
         final_key = xstrdup(pool_key);
-    json_object_set_new(result, "active_account_id", json_string(final_key));
+    int active_ok = set_json_string(result, "active_account_id", final_key) == 0;
     free(final_key);
+    if (!active_ok)
+        goto fail;
     free(pool_key);
     return result;
+
+fail:
+    free(pool_key);
+    json_decref(result);
+    return NULL;
 }
 
 json_t *codex_accounts_entry_remove(json_t *entry, const char *account_id)
@@ -599,9 +641,14 @@ json_t *codex_accounts_entry_remove_checked(json_t *entry, const char *account_i
     }
     size_t chosen = active_index != SIZE_MAX ? active_index : 0;
     char *chosen_key = codex_accounts_object_pool_key(json_array_get(result_array, chosen));
-    if (chosen_key) {
-        json_object_set_new(result, "active_account_id", json_string(chosen_key));
-        free(chosen_key);
+    int chosen_ok = !chosen_key || set_json_string(result, "active_account_id", chosen_key) == 0;
+    free(chosen_key);
+    if (!chosen_ok) {
+        /* OOM while setting the successor's key: report no removal (removed_out = 0). */
+        if (removed_out)
+            *removed_out = 0;
+        json_decref(result);
+        return NULL;
     }
     return result;
 }
@@ -615,7 +662,8 @@ int codex_accounts_entry_set_active(json_t *entry, const char *account_id)
     if (!key)
         return -1;
     codex_accounts_entry_migrate(entry);
-    json_object_set_new(entry, "active_account_id", json_string(key));
+    int ok = json_is_array(json_object_get(entry, "accounts")) &&
+             set_json_string(entry, "active_account_id", key) == 0;
     free(key);
-    return 0;
+    return ok ? 0 : -1;
 }
