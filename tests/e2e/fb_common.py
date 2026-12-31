@@ -234,9 +234,9 @@ def wait_until(pred: Any, timeout: float = 5.0, desc: str = "condition") -> None
 def compile_getenv_shim(tmpdir: Path, env_var_name: str, marker_path: Path, secret: str) -> Path:
     """Test-only interposing shim: getenv(env_var_name) returns secret iff marker_path exists.
 
-    Linux/other ELF uses LD_PRELOAD + dlsym(RTLD_NEXT); Darwin uses a .dylib interposed via
-    DYLD_INTERPOSE and DYLD_INSERT_LIBRARIES. Lets an external test action make a pool credential
-    usable mid-process without touching production code or process env of hax.
+    Linux/other ELF uses LD_PRELOAD + dlsym(RTLD_NEXT); Darwin uses a .dylib __interpose record
+    loaded via DYLD_INSERT_LIBRARIES. Lets an external test action make a pool credential usable
+    mid-process without touching production code or process env of hax.
     """
     src = tmpdir / "getenv_shim.c"
     defs = (
@@ -252,19 +252,28 @@ def compile_getenv_shim(tmpdir: Path, env_var_name: str, marker_path: Path, secr
     )
     if sys.platform == "darwin":
         lib = tmpdir / "getenv_shim.dylib"
-        # dyld4 removed DYLD_FORCE_FLAT_NAMESPACE; __DATA,__interpose works with two-level
-        # namespaces and skips the interposer's own image when resolving getenv.
+        # Plain-pointer __DATA,__interpose tuple for arm64 builds; dyld matches section name
+        # __interpose in __DATA without flags and resolves the interposer's own getenv normally.
+        # No ptrauth signing: CI macOS builds pass no -arch arm64e flags (target arm64 only).
         code = (
-            "#include <mach-o/dyld-interposing.h>\n"
             "#include <stdlib.h>\n"
             "#include <string.h>\n"
             "#include <unistd.h>\n"
             + defs
+            + "typedef char *(*shim_env_getter)(const char *);\n"
+            + "struct shim_env_hook {\n"
+            + "    shim_env_getter replacement;\n"
+            + "    shim_env_getter target;\n"
+            + "};\n"
             + "static char *shim_getenv(const char *name) {\n"
             + body
             + "    return getenv(name);\n"
             + "}\n"
-            + "DYLD_INTERPOSE(shim_getenv, getenv)\n"
+            + "static __attribute__((used)) struct shim_env_hook shim_getenv_hook\n"
+            + '    __attribute__((section("__DATA,__interpose"))) = {\n'
+            + "    shim_getenv,\n"
+            + "    getenv,\n"
+            + "};\n"
         )
         src.write_text(code, encoding="utf-8")
         subprocess.run(["cc", "-dynamiclib", "-o", str(lib), str(src)], check=True, timeout=20)

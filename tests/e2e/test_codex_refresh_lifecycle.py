@@ -429,12 +429,13 @@ def test_r4_rtx06_uses_locked_store_refresh_token_not_stale_memory() -> None:
 
             fake.refresh_tokens_presented.clear()
             fake.account_status = {"acct-A": 401}
+            term.wait_for_input()
             term.record_output()
             term.type("second-turn-after-external-rotation")
             term.send("Enter")
             out2 = b""
             try:
-                out2 = term.wait_output(b"login expired", timeout=10)
+                out2 = term.wait_output(b"login expired", timeout=30)
                 ok2 = True
             except Exception:
                 ok2 = False

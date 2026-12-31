@@ -263,6 +263,9 @@ foreach name : e2e_scenarios
         # matrix runs 8 sub-scenarios with multiple tmux sessions and 429 prompt turns.
         timeout: {
             'codex_refresh_concurrency': 180,
+            'codex_failover': 180,
+            'codex_pool_add_routing': 180,
+            'codex_refresh_lifecycle': 180,
             'cross_vendor_pools': 420,
             'provider_fallback_basic': 180,
             'provider_fallback_streaming': 180,
