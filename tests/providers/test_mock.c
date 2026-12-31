@@ -69,7 +69,7 @@ static int capture_cb(const struct stream_event *ev, void *user)
         c->done_event_count++;
         c->usage = ev->u.done.usage;
         break;
-    case EV_ERROR:
+    case EV_PROVIDER_ERROR:
         c->error_event_count++;
         c->error_kind = ev->u.error.kind;
         break;

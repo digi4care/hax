@@ -35,7 +35,7 @@ class FakeVendors:
         *,
         host: str = "127.0.0.1",
         port: int = 0,
-        default_scenario: str = "ok",
+        default_scenario: str | dict[str, object] = "ok",
         tool_path: str = DEFAULT_TOOL_PATH,
         text_template: str = DEFAULT_TEXT_TEMPLATE,
         key_labels: dict[str, str] | None = None,
@@ -184,7 +184,7 @@ class FakeVendors:
         self._server.daemon_threads = True
         # Clients routinely close keep-alive GETs (/models probes) early; suppress socket teardown
         # tracebacks so scenario failures stay legible.
-        setattr(self._server, "handle_error", lambda request, client_address: None)
+        self._server.handle_error = lambda request, client_address: None
         self._port = self._server.server_port
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -233,18 +233,20 @@ class FakeVendors:
             self._scenarios[key] = _normalize_scenario(scenario)
         self._scenario_index[key] = 0
 
-    def set_default_scenario(self, scenario: Any) -> None:
+    def set_default_scenario(self, scenario: str | dict[str, object]) -> None:
         self.default_scenario = scenario
 
     def set_model_scenario(self, model: str, scenario: Any) -> None:
-        """Key scenarios by exact wire model ID instead of API key (optional per-model fallback tests)."""
+        """Key scenarios by exact wire model ID instead of API key (fallback tests)."""
         self._model_scenarios[model] = (
-            [_normalize_scenario(s) for s in scenario] if isinstance(scenario, list) else _normalize_scenario(scenario)
+            [_normalize_scenario(s) for s in scenario]
+            if isinstance(scenario, list)
+            else _normalize_scenario(scenario)
         )
         self._model_scenario_index[model] = 0
 
     def set_models_status(self, route_id: str | None, status: int | None) -> None:
-        """Override HTTP status for GET /models on one route (or all routes when route_id is None)."""
+        """Override HTTP status for GET /models on one route (or all when route_id is None)."""
         if status is None:
             self._models_status.pop(route_id, None)
         else:
@@ -399,7 +401,9 @@ class FakeVendors:
         if method == "GET" and clean_path.endswith("/models"):
             mstatus = self._models_status.get(route_id, self._models_status.get(None, 200))
             if mstatus and mstatus != 200:
-                raw_err = json.dumps({"error": {"message": f"models unavailable ({mstatus})"}}).encode()
+                raw_err = json.dumps(
+                    {"error": {"message": f"models unavailable ({mstatus})"}}
+                ).encode()
                 handler.send_response(mstatus)
                 handler.send_header("Content-Type", "application/json")
                 handler.send_header("Content-Length", str(len(raw_err)))
@@ -666,7 +670,9 @@ class FakeVendors:
                         "id": "chatcmpl-fake",
                         "object": "chat.completion.chunk",
                         "model": model,
-                        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+                        "choices": [
+                            {"index": 0, "delta": {"content": text}, "finish_reason": None}
+                        ],
                     }
                     frames.append("data: " + json.dumps(chunk))
                 frames.append("data: " + json.dumps(make_fin("stop")))

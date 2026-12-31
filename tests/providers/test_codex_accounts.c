@@ -5,7 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "config.h"
 #include "harness.h"
@@ -1275,6 +1274,7 @@ static void test_codex_accounts_alloc_fault_and_null_error_out(void)
     EXPECT(json_equal(base, snapshot));
     json_decref(upd);
     json_decref(snapshot);
+    json_decref(base);
 
     /* Fault-inject remove's json_deep_copy of remaining accounts. */
     json_t *rem_base =
@@ -1422,7 +1422,9 @@ static void test_ac13_remove_nonmatch_no_delete(void)
     json_t *a = make_pool_account("W1", "alice@example.com", "a");
     json_t *b = make_pool_account("W1", "bob@example.com", "b");
     json_t *entry = codex_accounts_entry_upsert(NULL, a);
-    entry = codex_accounts_entry_upsert(entry, b);
+    json_t *entry2 = codex_accounts_entry_upsert(entry, b);
+    json_decref(entry);
+    entry = entry2;
     json_decref(a);
     json_decref(b);
     EXPECT(entry != NULL);

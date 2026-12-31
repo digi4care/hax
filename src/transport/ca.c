@@ -210,6 +210,16 @@ void ca_init(void)
     if (info->age >= CURLVERSION_ELEVENTH)
         features = info->feature_names;
 #endif
+    /* ca_resolve overwrites its out-pointers unconditionally; release any earlier resolution
+     * (e.g. when CA overrides change and ca_init runs again). */
+    free(store_file);
+    free(store_dir);
+    free(proxy_file);
+    free(proxy_dir);
+    store_file = NULL;
+    store_dir = NULL;
+    proxy_file = NULL;
+    proxy_dir = NULL;
     enum ca_store_source source = ca_resolve("", getenv("CURL_CA_BUNDLE"), getenv("SSL_CERT_FILE"),
                                              getenv("SSL_CERT_DIR"), info->ssl_version, features,
                                              info->cainfo, info->capath, &store_file, &store_dir);

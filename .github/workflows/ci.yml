@@ -63,6 +63,75 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install dependencies
         run: scripts/install_deps.sh ci ${{ matrix.lint && 'lint' || '' }}
+      # System libcurl links an uninstrumented OpenSSL, whose internal hash-table locks show up
+      # as TSan data races. Build TSan-instrumented OpenSSL and curl into a local prefix for this
+      # job only. LDFLAGS (not LD_LIBRARY_PATH) embeds DT_RUNPATH into hax binaries so non-TSan
+      # child processes (python3, git, etc.) still load system libraries cleanly.
+      - name: Build TSan OpenSSL and curl
+        if: ${{ matrix.build_dir == 'build-tsan' }}
+        run: |
+          set -euo pipefail
+          prefix="${{ runner.temp }}/tsan-prefix"
+          src_root="${{ runner.temp }}/tsan-src"
+          mkdir -p "$src_root" "$prefix"
+          cd "$src_root"
+
+          openssl_ver=3.5.5
+          openssl_sha256=b28c91532a8b65a1f983b4c28b7488174e4a01008e29ce8e69bd789f28bc2a89
+          curl_ver=8.24.0
+          curl_sha256=879678355aba249bff88332d297dae28c606dbd435720faa52d166c2abf15ef4
+
+          curl -fsSLO "https://github.com/openssl/openssl/releases/download/openssl-${openssl_ver}/openssl-${openssl_ver}.tar.gz"
+          echo "${openssl_sha256}  openssl-${openssl_ver}.tar.gz" | sha256sum -c -
+          curl -fsSLO "https://curl.se/download/curl-${curl_ver}.tar.gz"
+          echo "${curl_sha256}  curl-${curl_ver}.tar.gz" | sha256sum -c -
+
+          tar -xzf "openssl-${openssl_ver}.tar.gz"
+          tar -xzf "curl-${curl_ver}.tar.gz"
+
+          tsan_cflags="-O1 -g -fsanitize=thread -fno-omit-frame-pointer"
+          (
+              cd "openssl-${openssl_ver}"
+              CFLAGS="$tsan_cflags" LDFLAGS="-fsanitize=thread" \
+                  ./Configure shared threads --prefix="$prefix" --openssldir="$prefix/ssl" \
+                  --libdir=lib no-docs
+              make -j"$(nproc)" build_sw
+              make install_sw
+          )
+
+          export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          (
+              cd "curl-${curl_ver}"
+              LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+              cmake -S . -B build -G Ninja \
+                  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+                  -DCMAKE_C_FLAGS="$tsan_cflags" \
+                  -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=thread -Wl,-rpath,$prefix/lib" \
+                  -DCMAKE_INSTALL_PREFIX="$prefix" \
+                  -DCMAKE_INSTALL_LIBDIR=lib \
+                  -DCMAKE_INSTALL_RPATH="$prefix/lib" \
+                  -DCMAKE_PREFIX_PATH="$prefix" \
+                  -DOPENSSL_ROOT_DIR="$prefix" \
+                  -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIBS=OFF -DBUILD_CURL_EXE=OFF \
+                  -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF -DCURL_BUILD_EVERYTHING=OFF \
+                  -DBUILD_LIBCURL_DOCS=OFF -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=OFF \
+                  -DCURL_USE_OPENSSL=ON -DCURL_ZLIB=ON \
+                  -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF -DUSE_NGHTTP2=OFF -DUSE_NGTCP2=OFF \
+                  -DUSE_LIBIDN2=OFF -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF -DCURL_USE_LIBSSH=OFF \
+                  -DCURL_USE_GSSAPI=OFF -DENABLE_ARES=OFF \
+                  -DCURL_CA_BUNDLE=none -DCURL_CA_PATH=none \
+                  -DCURL_DISABLE_LDAP=ON -DCURL_DISABLE_LDAPS=ON
+              LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                  cmake --build build -j"$(nproc)"
+              LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                  cmake --install build
+          )
+
+          test "$(pkg-config --variable=prefix libcurl)" = "$prefix"
+          {
+              echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH"
+              echo "LDFLAGS=-L$prefix/lib -Wl,-rpath,$prefix/lib -Wl,-rpath-link,$prefix/lib"
+          } >> "$GITHUB_ENV"
       # V=1 keeps every runner's full output, since CI logs are read after the fact.
       - name: Build
         run: make V=1

@@ -45,7 +45,7 @@ static int sink_on_event(const struct stream_event *event, void *user)
     if (event->kind == EV_DONE) {
         stream->usage = event->u.done.usage;
         attempt_log_record(&stream->attempts, &event->u.done.usage, &event->u.done.response);
-    } else if (event->kind == EV_ERROR) {
+    } else if (event->kind == EV_PROVIDER_ERROR) {
         if (!stream->error_message && event->u.error.message) {
             stream->error_message = xstrdup(event->u.error.message);
             stream->error_kind = event->u.error.kind;

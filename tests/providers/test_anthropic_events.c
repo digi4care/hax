@@ -18,8 +18,8 @@ struct captured_event {
     char *args_delta;
     char *json;
     char *message;
-    char *code;   /* EV_ERROR's */
-    char *detail; /* EV_ERROR's */
+    char *code;   /* EV_PROVIDER_ERROR's */
+    char *detail; /* EV_PROVIDER_ERROR's */
     char *response_id;
     char *served_model;
     struct stream_usage usage;
@@ -73,7 +73,7 @@ static int capture_event(const struct stream_event *event, void *user)
         if (event->u.done.response.model)
             captured->served_model = strdup(event->u.done.response.model);
         break;
-    case EV_ERROR:
+    case EV_PROVIDER_ERROR:
         captured->message = strdup(event->u.error.message ? event->u.error.message : "");
         captured->code = event->u.error.code ? strdup(event->u.error.code) : NULL;
         captured->detail = event->u.error.detail ? strdup(event->u.error.detail) : NULL;
@@ -292,7 +292,7 @@ static void test_stop_reason_max_tokens_is_error(void)
                  "\"usage\":{\"output_tokens\":99}}");
     FEED(parser, "{\"type\":\"message_stop\"}");
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(capture.events[0].message, "max_tokens") != NULL);
     EXPECT_STR_EQ(capture.events[0].code, "max_tokens");
 
@@ -312,7 +312,7 @@ static void test_stop_reason_context_window_exceeded_is_error(void)
                  "\"usage\":{\"output_tokens\":10}}");
     FEED(parser, "{\"type\":\"message_stop\"}");
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT_STR_EQ(capture.events[0].code, "model_context_window_exceeded");
     EVENTS_FIXTURE_FREE(capture, parser);
 }
@@ -324,7 +324,7 @@ static void test_stop_reason_pause_turn_is_error(void)
                  "\"usage\":{\"output_tokens\":10}}");
     FEED(parser, "{\"type\":\"message_stop\"}");
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(capture.events[0].message, "pause_turn") != NULL);
     EVENTS_FIXTURE_FREE(capture, parser);
 }
@@ -335,7 +335,7 @@ static void test_error_event(void)
     FEED(parser, "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\","
                  "\"message\":\"Overloaded\"}}");
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT_STR_EQ(capture.events[0].message, "Overloaded");
     EXPECT_STR_EQ(capture.events[0].code, "overloaded_error");
     EXPECT_STR_EQ(capture.events[0].detail, "Overloaded");
@@ -363,7 +363,7 @@ static void test_finalize_without_terminal_emits_error(void)
     FEED(parser, "{\"type\":\"content_block_delta\",\"index\":0,"
                  "\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}");
     anthropic_events_finalize(&parser);
-    EXPECT(capture.events[capture.n_events - 1].kind == EV_ERROR);
+    EXPECT(capture.events[capture.n_events - 1].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(capture.events[capture.n_events - 1].message, "stream ended") != NULL);
     EXPECT(parser.terminal_emitted == 1);
     EVENTS_FIXTURE_FREE(capture, parser);

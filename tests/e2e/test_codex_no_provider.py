@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-import time
 
 import fake_codex
 import harness
@@ -29,6 +28,9 @@ def _run_fake_oauth_picker(term: harness.Terminal, email: str) -> None:
     term.wait_for(deadline_marker, timeout=8)
     term.send("Enter")
     term.wait_for(f"logged in as {email}", timeout=15)
+    # Login attaches codex and switches provider before the REPL reads the next prompt; raw mode
+    # is only re-enabled inside input_readline, so typing before then loses or mangles Enter.
+    term.wait_for_input(timeout=15)
 
 
 def test_fresh_empty_codex_survives_recording_and_accounts_add_attaches_provider() -> None:
@@ -50,7 +52,7 @@ def test_fresh_empty_codex_survives_recording_and_accounts_add_attaches_provider
         assert env.get("HAX_NO_SESSION") != "1"
         term = harness.Terminal("", home=home, workdir=workdir, extra_env=env, size=(140, 40))
         try:
-            term.wait_for("❯", timeout=12)
+            term.wait_for_input(timeout=12)
             screen_before = _plain(term.screen())
             harness.expect(
                 "no provider" in screen_before,
@@ -71,15 +73,16 @@ def test_fresh_empty_codex_survives_recording_and_accounts_add_attaches_provider
             term.type("/model gpt-5")
             term.send("Enter")
             term.wait_for("switched to codex · gpt-5", timeout=10)
-            time.sleep(0.2)
+            term.wait_for_input(timeout=10)
 
             # A real model turn must now reach FakeCodex on the attached provider.
-            fake.requests.clear()
+            requests_before = len(fake.requests)
             term.record_output()
             term.type("hi after accounts add")
             term.send("Enter")
             term.wait_output(b"Hello", count=1, timeout=15)
             term.wait_for("❯", timeout=8)
+            term.wait_for_input(timeout=10)
         finally:
             term.send("C-d")
             try:
@@ -88,10 +91,11 @@ def test_fresh_empty_codex_survives_recording_and_accounts_add_attaches_provider
                 pass
             term.close()
 
+        new_requests = fake.requests[requests_before:]
         posts = [
-            r for r in fake.requests if r["method"] == "POST" and "/codex/responses" in r["path"]
+            r for r in new_requests if r["method"] == "POST" and "/codex/responses" in r["path"]
         ]
-        harness.expect(bool(posts), f"no model POST hit FakeCodex after attach: {fake.requests!r}")
+        harness.expect(bool(posts), f"no model POST hit FakeCodex after attach: {new_requests!r}")
         # Session recording wrote files inside the scratch XDG_STATE_HOME.
         recorded = [p for p in (home / "state").rglob("*.jsonl") if p.is_file()]
         harness.expect(
@@ -117,7 +121,7 @@ def test_fresh_empty_codex_login_slash_command_attaches_provider() -> None:
         )
         term = harness.Terminal("", home=home, workdir=workdir, extra_env=env, size=(140, 40))
         try:
-            term.wait_for("❯", timeout=12)
+            term.wait_for_input(timeout=12)
             term.type("/login codex")
             term.send("Enter")
             _run_fake_oauth_picker(term, email)
@@ -127,12 +131,14 @@ def test_fresh_empty_codex_login_slash_command_attaches_provider() -> None:
             term.type("/model gpt-5")
             term.send("Enter")
             term.wait_for("switched to codex · gpt-5", timeout=10)
-            time.sleep(0.2)
+            term.wait_for_input(timeout=10)
+            requests_before = len(fake.requests)
             term.record_output()
             term.type("hi after slash login")
             term.send("Enter")
             term.wait_output(b"Hello", count=1, timeout=15)
             term.wait_for("❯", timeout=8)
+            term.wait_for_input(timeout=10)
         finally:
             term.send("C-d")
             try:
@@ -141,8 +147,9 @@ def test_fresh_empty_codex_login_slash_command_attaches_provider() -> None:
                 pass
             term.close()
 
+        new_requests = fake.requests[requests_before:]
         posts = [
-            r for r in fake.requests if r["method"] == "POST" and "/codex/responses" in r["path"]
+            r for r in new_requests if r["method"] == "POST" and "/codex/responses" in r["path"]
         ]
         harness.expect(bool(posts), "login_command attach did not produce a codex POST")
 
@@ -201,7 +208,7 @@ def _run_first_attach_case(
 
         term = harness.Terminal("", home=home, workdir=workdir, extra_env=extra_env, size=(140, 40))
         try:
-            term.wait_for("❯", timeout=15)
+            term.wait_for_input(timeout=15)
             screen_before = _strip_ansi(term.screen())
             harness.expect(
                 "no provider" in screen_before,
@@ -213,6 +220,7 @@ def _run_first_attach_case(
             term.wait_for("log in to ChatGPT with", timeout=15)
             term.send("Enter")
             term.wait_for(f"logged in as {email}", timeout=20)
+            term.wait_for_input(timeout=20)
             keys = pool_store.pool_keys(home)
             harness.expect(len(keys) == 1, f"expected 1 stored account after {command}, got {keys}")
 
@@ -229,7 +237,8 @@ def _run_first_attach_case(
                 )
 
                 # Prove the resolved model is actually active on the wire, not just banner text.
-                fake.requests.clear()
+                term.wait_for_input(timeout=10)
+                requests_before = len(fake.requests)
                 term.record_output()
                 term.type("hello after attach")
                 term.send("Enter")
@@ -238,12 +247,13 @@ def _run_first_attach_case(
 
                 posts = [
                     r
-                    for r in fake.requests
+                    for r in fake.requests[requests_before:]
                     if r["method"] == "POST" and "/backend-api/codex/responses" in r["path"]
                 ]
                 harness.expect(
                     bool(posts),
-                    f"no codex responses POST hit FakeCodex after attach: {fake.requests!r}",
+                    f"no codex responses POST hit FakeCodex after attach: "
+                    f"{fake.requests[requests_before:]!r}",
                 )
                 body = json.loads(posts[-1]["body"])
                 harness.expect(

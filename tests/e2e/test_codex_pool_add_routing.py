@@ -29,6 +29,7 @@ def _plain(text: str) -> str:
 
 
 def _list_codex_rows(term: harness.Terminal) -> tuple[int, str]:
+    term.wait_for_input()
     term.record_output()
     term.type("/accounts list")
     term.send("Enter")

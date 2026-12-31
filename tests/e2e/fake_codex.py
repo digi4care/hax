@@ -1056,7 +1056,6 @@ def install_fake_browser(
     fake: FakeCodex, bin_dir: Path, identity_selector: Any = None
 ) -> dict[str, str]:
     bin_dir.mkdir(parents=True, exist_ok=True)
-    script = bin_dir / "xdg-open"
     log_path = fake.opened_urls_file
     # env proxy from fake
     env = fake.env
@@ -1106,8 +1105,11 @@ except Exception as e:
     sys.exit(1)
 sys.exit(1)
 """
-    script.write_text(content, encoding="utf-8")
-    script.chmod(0o755)
+    # browser_open_url runs "open" on macOS and "xdg-open" elsewhere; both resolve via PATH.
+    for name in ("xdg-open", "open"):
+        cmd = bin_dir / name
+        cmd.write_text(content, encoding="utf-8")
+        cmd.chmod(0o755)
     env_out = dict(env)
     env_out["PATH"] = str(bin_dir) + ":" + os.environ.get("PATH", "")
     return env_out

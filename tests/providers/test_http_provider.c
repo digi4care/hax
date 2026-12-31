@@ -276,7 +276,7 @@ struct error_log {
 static int log_error(const struct stream_event *event, void *user)
 {
     struct error_log *log = user;
-    if (event->kind == EV_ERROR) {
+    if (event->kind == EV_PROVIDER_ERROR) {
         log->n_errors++;
         snprintf(log->message, sizeof(log->message), "%s", event->u.error.message);
         log->kind = event->u.error.kind;
@@ -2673,7 +2673,7 @@ struct multi_wire_out {
 static int capture_multi_wire(const struct stream_event *ev, void *user)
 {
     struct multi_wire_out *out = user;
-    if (ev->kind == EV_ERROR) {
+    if (ev->kind == EV_PROVIDER_ERROR) {
         out->n_errors++;
         snprintf(out->message, sizeof(out->message), "%s", ev->u.error.message);
     } else if (ev->kind == EV_TEXT_DELTA && ev->u.text_delta.text) {

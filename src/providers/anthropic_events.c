@@ -298,7 +298,7 @@ static void emit_terminal_error(struct anthropic_events *parser, const char *mes
     parser->terminal_emitted = 1;
     struct stream_response response = response_of(parser);
     struct stream_event event = {
-        .kind = EV_ERROR,
+        .kind = EV_PROVIDER_ERROR,
         .u.error = {.message = message,
                     .http_status = 0,
                     .code = code,
