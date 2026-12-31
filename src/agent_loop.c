@@ -341,7 +341,7 @@ static void loop_run_active(const struct agent_loop_params *params,
                 !turn_has_visible_output(&loop_turn.assembly)) {
                 /* Advance clears session->serving and frees the model/model_label strings
                  * turn_route borrows when already serving a fallback route; keep owned copies
-                 * so failed EV_RETRY/EV_ERROR attempt usage lands on the failed route. */
+                 * so failed EV_RETRY/EV_PROVIDER_ERROR attempt usage lands on the failed route. */
                 char *failed_model = turn_route.model ? xstrdup(turn_route.model) : NULL;
                 char *failed_label =
                     turn_route.model_label ? xstrdup(turn_route.model_label) : NULL;

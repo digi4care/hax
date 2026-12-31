@@ -378,7 +378,7 @@ static void emit_terminal_event(struct chat_events *parser)
     struct stream_response response = response_of(parser);
     if (parser->finish_error) {
         struct stream_event event = {
-            .kind = EV_ERROR,
+            .kind = EV_PROVIDER_ERROR,
             .u.error =
                 {
                     .message = parser->finish_error,
@@ -473,7 +473,7 @@ static void handle_error(struct chat_events *parser, json_t *error)
         code = json_string_value(json_object_get(error, "type"));
     struct stream_response response = response_of(parser);
     struct stream_event event = {
-        .kind = EV_ERROR,
+        .kind = EV_PROVIDER_ERROR,
         .u.error =
             {
                 .message = message ? message : "provider error",
@@ -565,7 +565,7 @@ void chat_events_finalize(struct chat_events *parser)
 
     struct stream_response response = response_of(parser);
     struct stream_event event = {
-        .kind = EV_ERROR,
+        .kind = EV_PROVIDER_ERROR,
         .u.error =
             {
                 .message = "stream ended before completion",

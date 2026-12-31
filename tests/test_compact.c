@@ -200,13 +200,14 @@ static void emit_done(stream_cb cb, void *user, long input_tokens)
 static void emit_error(stream_cb cb, void *user, const char *message,
                        const struct stream_usage *usage)
 {
-    struct stream_event ev = {.kind = EV_ERROR, .u.error = {.message = message, .usage = usage}};
+    struct stream_event ev = {.kind = EV_PROVIDER_ERROR,
+                              .u.error = {.message = message, .usage = usage}};
     cb(&ev, user);
 }
 
 static void emit_rejection(stream_cb cb, void *user, enum api_error_kind kind)
 {
-    struct stream_event ev = {.kind = EV_ERROR,
+    struct stream_event ev = {.kind = EV_PROVIDER_ERROR,
                               .u.error = {.message = "request too large", .kind = kind}};
     cb(&ev, user);
 }

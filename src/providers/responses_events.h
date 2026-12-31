@@ -34,7 +34,7 @@ void responses_events_free(struct responses_events *events);
 /* Parse one SSE data payload. Invalid and unrecognized payloads are ignored. */
 void responses_events_feed(struct responses_events *events, const char *data);
 
-/* Emit EV_ERROR if the transport closes before a terminal response event. */
+/* Emit EV_PROVIDER_ERROR if the transport closes before a terminal response event. */
 void responses_events_finalize(struct responses_events *events);
 
 #endif /* HAX_PROVIDERS_RESPONSES_EVENTS_H */

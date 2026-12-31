@@ -170,7 +170,7 @@ static int log_event(const struct stream_event *event, void *user)
         if (event->u.retry.usage && event->u.retry.usage->input_tokens > 0)
             log->retry_usage_input += event->u.retry.usage->input_tokens;
         break;
-    case EV_ERROR:
+    case EV_PROVIDER_ERROR:
         log->n_error++;
         log->error_status = event->u.error.http_status;
         snprintf(log->error_code, sizeof(log->error_code), "%s",
@@ -215,6 +215,8 @@ static int custom_failover_always(void *ctx, const struct http_quota_evidence *e
 static int tick_abort_after_headers(void *user)
 {
     struct loopback *server = user;
+    if (!atomic_load(&server->request_read))
+        return 0;
     return server->requests[0][0] && strstr(server->requests[0], "\r\n\r\n") != NULL;
 }
 

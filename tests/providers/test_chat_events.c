@@ -19,8 +19,8 @@ struct captured_event {
     char *name;
     char *args_delta;
     char *message;
-    char *code;   /* EV_ERROR's */
-    char *detail; /* EV_ERROR's */
+    char *code;   /* EV_PROVIDER_ERROR's */
+    char *detail; /* EV_PROVIDER_ERROR's */
     int http_status;
     struct stream_usage usage;
     char *response_id;
@@ -87,7 +87,7 @@ static int capture_event(const struct stream_event *event, void *user)
         captured->served_model = dup_or_null(event->u.done.response.model);
         captured->route = dup_or_null(event->u.done.response.route);
         break;
-    case EV_ERROR:
+    case EV_PROVIDER_ERROR:
         captured->message = strdup(event->u.error.message ? event->u.error.message : "");
         captured->code = event->u.error.code ? strdup(event->u.error.code) : NULL;
         captured->detail = event->u.error.detail ? strdup(event->u.error.detail) : NULL;
@@ -513,7 +513,7 @@ static void test_finish_reason_length_emits_error(void)
                               "\"prompt_tokens\":1234,\"completion_tokens\":56}}");
     chat_events_feed(&parser, "[DONE]");
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(capture.events[0].message, "length") != NULL);
     EXPECT_STR_EQ(capture.events[0].code, "length");
     EXPECT(capture.events[0].usage.input_tokens == 1234);
@@ -529,7 +529,7 @@ static void test_finish_reason_length_error_on_close_without_sentinel(void)
     EXPECT(capture.n_events == 0);
     chat_events_finalize(&parser);
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(capture.events[0].message, "length") != NULL);
     EVENTS_FIXTURE_FREE(capture, parser);
 }
@@ -541,7 +541,7 @@ static void test_finish_reason_content_filter_emits_error(void)
     EXPECT(capture.n_events == 0);
     chat_events_feed(&parser, "[DONE]");
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(capture.events[0].message, "content_filter") != NULL);
     EXPECT(capture.events[0].code == NULL);
     EVENTS_FIXTURE_FREE(capture, parser);
@@ -561,7 +561,7 @@ static void test_native_finish_error_emits_error(void)
     EXPECT(parser.terminal_emitted == 0);
     chat_events_finalize(&parser);
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(capture.events[0].message, "network_error") != NULL);
     EXPECT(parser.terminal_emitted == 1);
     EVENTS_FIXTURE_FREE(capture, parser);
@@ -586,7 +586,7 @@ static void test_native_finish_error_without_reason_emits_error(void)
     EXPECT(capture.n_events == 0);
     chat_events_finalize(&parser);
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(capture.events[0].message, "error") != NULL);
     EVENTS_FIXTURE_FREE(capture, parser);
 }
@@ -610,7 +610,7 @@ static void test_finish_reason_error_emits_error(void)
     EXPECT(capture.n_events == 0);
     chat_events_finalize(&parser);
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(capture.events[0].message, "error") != NULL);
     EVENTS_FIXTURE_FREE(capture, parser);
 }
@@ -647,7 +647,7 @@ static void test_finish_reason_network_error_emits_error(void)
     EXPECT(capture.n_events == 0);
     chat_events_finalize(&parser);
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(capture.events[0].message, "upstream error: network_error") != NULL);
     EVENTS_FIXTURE_FREE(capture, parser);
 }
@@ -660,7 +660,7 @@ static void test_native_error_dominates_truncation(void)
     EXPECT(capture.n_events == 0);
     chat_events_finalize(&parser);
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(capture.events[0].message, "upstream error: network_error") != NULL);
     EVENTS_FIXTURE_FREE(capture, parser);
 }
@@ -671,7 +671,7 @@ static void test_native_finish_benign_without_reason_is_not_a_finish(void)
     feed_finish_native(&parser, NULL, "end_turn");
     chat_events_finalize(&parser);
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(capture.events[0].message, "stream ended before completion") != NULL);
     EVENTS_FIXTURE_FREE(capture, parser);
 }
@@ -683,7 +683,7 @@ static void test_native_finish_error_on_close_without_sentinel(void)
     EXPECT(capture.n_events == 0);
     chat_events_finalize(&parser);
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(capture.events[0].message, "network_error") != NULL);
     EVENTS_FIXTURE_FREE(capture, parser);
 }
@@ -701,7 +701,7 @@ static void test_response_identity_survives_native_error(void)
     chat_events_feed(&parser, "[DONE]");
     chat_events_finalize(&parser);
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT_STR_EQ(capture.events[0].response_id, "gen-net");
     EXPECT_STR_EQ(capture.events[0].route, "OpenAI");
     EXPECT(capture.events[0].usage.input_tokens == 1234);
@@ -746,7 +746,7 @@ static void test_error_object_emits_error(void)
     EVENTS_FIXTURE(capture, parser);
     chat_events_feed(&parser, "{\"error\":{\"message\":\"Rate limit exceeded\",\"code\":429}}");
     EXPECT(capture.n_events == 1);
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT_STR_EQ(capture.events[0].message, "Rate limit exceeded");
     EXPECT(parser.terminal_emitted == 1);
     EVENTS_FIXTURE_FREE(capture, parser);
@@ -790,7 +790,7 @@ static void test_finalize_without_terminal_emits_error(void)
     chat_events_finalize(&parser);
     EXPECT(capture.n_events == 2);
     EXPECT(capture.events[0].kind == EV_TEXT_DELTA);
-    EXPECT(capture.events[1].kind == EV_ERROR);
+    EXPECT(capture.events[1].kind == EV_PROVIDER_ERROR);
     EXPECT(strstr(capture.events[1].message, "stream ended") != NULL);
     EXPECT(parser.terminal_emitted == 1);
     EVENTS_FIXTURE_FREE(capture, parser);
@@ -921,7 +921,7 @@ static void test_response_identity_survives_finalize_without_terminal(void)
                               "\"provider\":\"OpenAI\",\"choices\":[{\"delta\":"
                               "{\"content\":\"par\"}}]}");
     chat_events_finalize(&parser);
-    EXPECT(capture.events[1].kind == EV_ERROR);
+    EXPECT(capture.events[1].kind == EV_PROVIDER_ERROR);
     EXPECT_STR_EQ(capture.events[1].response_id, "gen-cut");
     EXPECT_STR_EQ(capture.events[1].served_model, "openai/gpt-4o-mini");
     EXPECT_STR_EQ(capture.events[1].route, "OpenAI");
@@ -936,7 +936,7 @@ static void test_response_identity_survives_truncation_error(void)
                               "\"provider\":\"OpenAI\",\"choices\":[{\"delta\":{},"
                               "\"finish_reason\":\"length\"}]}");
     chat_events_feed(&parser, "[DONE]");
-    EXPECT(capture.events[0].kind == EV_ERROR);
+    EXPECT(capture.events[0].kind == EV_PROVIDER_ERROR);
     EXPECT_STR_EQ(capture.events[0].response_id, "gen-xyz");
     EXPECT_STR_EQ(capture.events[0].route, "OpenAI");
     EVENTS_FIXTURE_FREE(capture, parser);

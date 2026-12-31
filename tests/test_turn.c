@@ -47,7 +47,8 @@ static void feed_done(struct turn *t)
 
 static void feed_error(struct turn *t, const char *msg)
 {
-    struct stream_event ev = {.kind = EV_ERROR, .u.error = {.message = msg, .http_status = 0}};
+    struct stream_event ev = {.kind = EV_PROVIDER_ERROR,
+                              .u.error = {.message = msg, .http_status = 0}};
     turn_consume(t, &ev);
 }
 

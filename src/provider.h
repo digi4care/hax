@@ -49,7 +49,7 @@ enum stream_event_kind {
     EV_RETRY,           /* transient attempt failed; another will follow */
     EV_PROGRESS,        /* prompt-prefill progress; not committed to history */
     EV_DONE,
-    EV_ERROR,
+    EV_PROVIDER_ERROR,
 };
 
 struct stream_event {

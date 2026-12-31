@@ -30,4 +30,9 @@ void provider_fallback_preflight(struct agent_session *session, struct provider 
 int provider_fallback_advance_on_error(struct agent_session *session, struct provider *primary,
                                        const struct agent_stream *stream);
 
+/* Destroy all cached and overflow fallback provider instances (joining background probes)
+ * and reset cooldown state. Must run after session/agent teardown and before global libcurl
+ * cleanup; never destroys the primary provider, which the caller still owns. */
+void provider_fallback_shutdown(void);
+
 #endif /* HAX_PROVIDER_FALLBACK_H */

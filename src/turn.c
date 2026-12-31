@@ -238,7 +238,7 @@ void turn_consume(struct turn *turn, const struct stream_event *event)
         flush_text(turn);
         turn->state = TURN_DONE;
         break;
-    case EV_ERROR:
+    case EV_PROVIDER_ERROR:
         /* Abort repair must tag partial text before it becomes a history item. */
         turn->state = TURN_FAILED;
         break;

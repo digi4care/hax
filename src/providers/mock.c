@@ -371,7 +371,7 @@ static int emit_overflow(stream_cb callback, void *callback_user, long request_t
                         request_tokens, limit_tokens)
             : xstrdup("the request exceeds the available context size, try increasing it");
     struct stream_event event = {
-        .kind = EV_ERROR,
+        .kind = EV_PROVIDER_ERROR,
         .u.error = {.message = message, .http_status = 400, .kind = API_ERROR_CONTEXT_OVERFLOW},
     };
     int rc = callback(&event, callback_user);
@@ -646,7 +646,7 @@ static int mock_stream(struct provider *provider, const struct context *context,
     FILE *script = fopen(mock->script_path, "r");
     if (!script) {
         char *message = xasprintf("mock: cannot open '%s': %s", mock->script_path, strerror(errno));
-        struct stream_event event = {.kind = EV_ERROR,
+        struct stream_event event = {.kind = EV_PROVIDER_ERROR,
                                      .u.error = {.message = message, .http_status = 0}};
         callback(&event, callback_user);
         free(message);

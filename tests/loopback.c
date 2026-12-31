@@ -70,6 +70,7 @@ static void *serve_connections(void *user)
         atomic_fetch_add(&server->accepted, 1);
 
         read_request(client_fd, server->requests[i], sizeof(server->requests[i]));
+        atomic_store(&server->request_read, 1);
         if (server->delay_ms > 0) {
             struct timespec delay = {server->delay_ms / 1000, (server->delay_ms % 1000) * 1000000L};
             nanosleep(&delay, NULL);

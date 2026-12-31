@@ -6,9 +6,9 @@ from __future__ import annotations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import fb_common as fb
 import harness
 from fake_vendors import FakeVendors
-import fb_common as fb
 
 
 def test_same_provider_fallback_reuses_route_pool() -> None:
@@ -23,7 +23,7 @@ def test_same_provider_fallback_reuses_route_pool() -> None:
     routes, labels = fb.build_routes(defs)
     with TemporaryDirectory() as td, FakeVendors(routes, key_labels=labels) as fv:
         home = Path(td)
-        # Primary model m-a fails on all pool keys; target is SAME provider prim with different model m-b.
+        # Primary m-a fails on all pool keys; target SAME provider prim, model m-b.
         fv.set_model_scenario("m-a", {"type": "500"})
         fv.set_model_scenario("m-b", {"type": "ok", "text": "same provider pool model b served"})
         cfg = fb.base_config(fv, defs, "prim", "m-a", {"prim/m-a": ["prim/m-b"]})
@@ -36,11 +36,13 @@ def test_same_provider_fallback_reuses_route_pool() -> None:
         )
         posts = fb.chat_posts(fv, "prim")
         harness.expect(len(posts) >= 2, f"primary m-a plus fallback m-b requests: {len(posts)}")
-        harness.expect(posts[0]["model"] == "m-a" and posts[-1]["model"] == "m-b", "model moved m-a -> m-b")
+        harness.expect(
+            posts[0]["model"] == "m-a" and posts[-1]["model"] == "m-b", "model moved m-a -> m-b"
+        )
         pool_labels = {f"prim-pool-{i}-label" for i in range(2)}
         harness.expect(
             all(p["bearer_label"] in pool_labels for p in posts),
-            f"all requests use same-provider pool credentials: {[p['bearer_label'] for p in posts]}",
+            f"same-provider pool credentials: {[p['bearer_label'] for p in posts]}",
         )
         harness.expect(
             all(str(p["path"]).startswith("/fb-prim/v1/") for p in posts),
@@ -70,11 +72,17 @@ def test_cross_provider_uses_own_instance_credentials_and_pool() -> None:
         fv.set_scenario("back1-pool-0-label", {"type": "ok", "text": "cross pool fallback served"})
         cfg = fb.base_config(fv, defs, "prim", "m-a", {"prim/m-a": ["back1/m-b"]})
         extra_env = {
-            "FB_X_PK1": "cross-prim-key-1", "FB_X_PK2": "cross-prim-key-2",
-            "FB_X_BK1": "cross-back-key-1", "FB_X_BK2": "cross-back-key-2",
+            "FB_X_PK1": "cross-prim-key-1",
+            "FB_X_PK2": "cross-prim-key-2",
+            "FB_X_BK1": "cross-back-key-1",
+            "FB_X_BK2": "cross-back-key-2",
         }
         res = fb.run_hax(home, home / "wd", cfg, extra_env=extra_env)
-        harness.expect(res.returncode == 0 and "cross pool fallback served" in res.stdout, "cross provider served", res)
+        harness.expect(
+            res.returncode == 0 and "cross pool fallback served" in res.stdout,
+            "cross provider served",
+            res,
+        )
         b1 = fb.chat_posts(fv, "back1")
         harness.expect(len(b1) == 1, "one POST on cross-provider target")
         harness.expect(
@@ -83,7 +91,7 @@ def test_cross_provider_uses_own_instance_credentials_and_pool() -> None:
         )
         prim_labels = {p["bearer_label"] for p in fb.chat_posts(fv, "prim")}
         harness.expect(
-            prim_labels and prim_labels.issubset({"prim-pool-0-label", "prim-pool-1-label"}),
+            bool(prim_labels) and prim_labels.issubset({"prim-pool-0-label", "prim-pool-1-label"}),
             f"primary pool isolation: {prim_labels}",
         )
 
@@ -97,12 +105,20 @@ def test_no_provider_level_round_robin_across_fallback_turns() -> None:
     routes, labels = fb.build_routes(defs)
     with TemporaryDirectory() as td, FakeVendors(routes, key_labels=labels) as fv:
         home = Path(td)
-        fv.set_scenario("prim-key-label", [{"type": "500", "retry_after_s": 120}, {"type": "ok", "text": "should not run"}])
-        fv.set_scenario("back1-key-label", [
-            {"type": "ok", "text": "fallback b1 turn one"},
-            {"type": "ok", "text": "fallback b1 turn two"},
-        ])
-        fv.set_scenario("back2-key-label", {"type": "ok", "text": "fallback b2 should not alternate in"})
+        fv.set_scenario(
+            "prim-key-label",
+            [{"type": "500", "retry_after_s": 120}, {"type": "ok", "text": "should not run"}],
+        )
+        fv.set_scenario(
+            "back1-key-label",
+            [
+                {"type": "ok", "text": "fallback b1 turn one"},
+                {"type": "ok", "text": "fallback b1 turn two"},
+            ],
+        )
+        fv.set_scenario(
+            "back2-key-label", {"type": "ok", "text": "fallback b2 should not alternate in"}
+        )
         cfg = fb.base_config(fv, defs, "prim", "m-a", {"prim/m-a": ["back1/m-b", "back2/m-c"]})
         term = fb.open_repl(home, home / "wd", cfg)
         try:
@@ -136,8 +152,12 @@ def test_route_local_pool_rotation_unchanged_with_and_without_fallback() -> None
         routes, key_labels = fb.build_routes(defs)
         with TemporaryDirectory() as td, FakeVendors(routes, key_labels=key_labels) as fv:
             home = Path(td)
-            fv.set_scenario("prim-pool-0-label", {"type": "ok", "text": f"healthy reply {label} one"})
-            fv.set_scenario("prim-pool-1-label", {"type": "ok", "text": f"healthy reply {label} two"})
+            fv.set_scenario(
+                "prim-pool-0-label", {"type": "ok", "text": f"healthy reply {label} one"}
+            )
+            fv.set_scenario(
+                "prim-pool-1-label", {"type": "ok", "text": f"healthy reply {label} two"}
+            )
             cfg = fb.base_config(fv, defs, "prim", "m-a", fallbacks)
             extra_env = {"FB_RR_PK1": "rr-local-key-1", "FB_RR_PK2": "rr-local-key-2"}
             term = fb.open_repl(home, home / "wd", cfg, extra_env=extra_env)
@@ -148,10 +168,13 @@ def test_route_local_pool_rotation_unchanged_with_and_without_fallback() -> None
                 term.close()
             posts = fb.chat_posts(fv, "prim")
             harness.expect(
-                [p["bearer_label"] for p in posts[:2]] == ["prim-pool-0-label", "prim-pool-1-label"],
-                f"{label}: route-local round-robin account rotation preserved ({[p['bearer_label'] for p in posts]})",
+                [p["bearer_label"] for p in posts[:2]]
+                == ["prim-pool-0-label", "prim-pool-1-label"],
+                f"{label}: round-robin preserved ({[p['bearer_label'] for p in posts]})",
             )
-            harness.expect(len(fb.chat_posts(fv, "back1")) == 0, f"{label}: healthy primary never falls back")
+            harness.expect(
+                len(fb.chat_posts(fv, "back1")) == 0, f"{label}: healthy primary never falls back"
+            )
 
 
 if __name__ == "__main__":

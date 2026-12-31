@@ -63,7 +63,7 @@ static int scripted_stream(struct provider *p, const struct context *ctx, const 
     }
     if (script == SCRIPT_ERROR) {
         struct stream_usage usage = usage_tokens(10, 0);
-        struct stream_event error = {.kind = EV_ERROR,
+        struct stream_event error = {.kind = EV_PROVIDER_ERROR,
                                      .u.error = {.message = "overloaded",
                                                  .kind = API_ERROR_CONTEXT_OVERFLOW,
                                                  .usage = &usage}};

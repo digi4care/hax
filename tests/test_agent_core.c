@@ -5,12 +5,19 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#if defined(__FreeBSD__) || defined(__NetBSD__)
+#include <sys/sysctl.h>
+#endif
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 #include "agent_core.h"
 #include "catalog.h"
@@ -32,6 +39,43 @@
 #include "providers/http_provider.h"
 #include "system/clock.h"
 #include "text/base64.h"
+
+static char t_rr_09_exe[4096];
+
+static void t_rr_09_resolve_exe(int argc, char **argv)
+{
+    t_rr_09_exe[0] = '\0';
+#if defined(__linux__)
+    ssize_t l = readlink("/proc/self/exe", t_rr_09_exe, sizeof(t_rr_09_exe) - 1);
+    if (l > 0) {
+        t_rr_09_exe[l] = '\0';
+        return;
+    }
+#endif
+#if defined(__FreeBSD__) || defined(__NetBSD__)
+#if defined(KERN_PROC_PATHNAME)
+    {
+        int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
+        size_t sz = sizeof(t_rr_09_exe);
+        if (sysctl(mib, 4, t_rr_09_exe, &sz, NULL, 0) == 0 && sz > 1)
+            return;
+    }
+#endif
+#endif
+#if defined(__APPLE__)
+    {
+        uint32_t sz = sizeof(t_rr_09_exe);
+        if (_NSGetExecutablePath(t_rr_09_exe, &sz) == 0)
+            return;
+    }
+#endif
+    /* OpenBSD and other platforms: fall back to argv[0] resolved. */
+    if (argc > 0 && argv && argv[0]) {
+        if (realpath(argv[0], t_rr_09_exe))
+            return;
+        snprintf(t_rr_09_exe, sizeof(t_rr_09_exe), "%s", argv[0]);
+    }
+}
 
 static void test_session_append(void)
 {
@@ -1430,10 +1474,8 @@ static int t_rr_09_child_main(int argc, char **argv)
 
 static void test_t_rr_09_multiproc(void)
 {
-    char exe[4096];
-    ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    EXPECT(len > 0);
-    exe[len > 0 ? len : 0] = '\0';
+    EXPECT(t_rr_09_exe[0] != '\0');
+    char *exe = t_rr_09_exe;
     char *dir = t_tempdir();
     setenv("XDG_STATE_HOME", dir, 1);
     setenv("HOME", dir, 1);
@@ -1529,6 +1571,7 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--t-rr-09-child") == 0)
         return t_rr_09_child_main(argc, argv);
+    t_rr_09_resolve_exe(argc, argv);
     /* First: the catalog refresh starts at most once per process. */
     test_prepare_resumed_starts_catalog_refresh();
     test_session_append();
