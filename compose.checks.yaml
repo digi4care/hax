@@ -1,0 +1,77 @@
+# Scoped local check for hosts missing the hax toolchain (such as NixOS).
+# Mirrors only the Arch container job of .github/workflows/ci.yml on this host's
+# single architecture; it is not complete project/CI validation. Run with:
+#   docker compose -f compose.checks.yaml run --rm checks
+services:
+  checks:
+    image: archlinux:latest
+    # PID 1 reaps killed orphans (task tests assert this), matching CI's --init.
+    init: true
+    working_dir: /work
+    environment:
+      # Opt in to the full sync-and-upgrade pacman path CI container jobs use.
+      HAX_DEPS_UPGRADE: "1"
+    volumes:
+      - type: bind
+        source: .
+        target: /work
+        read_only: true
+      - type: volume
+        source: build
+        target: /work/build
+    command:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        print_scope() {
+            cat <<EOF
+        === hax local check scope ===
+        Scope: one Arch Linux container on one architecture ($(uname -m)).
+        Identity: package setup runs as root; build, test, and lint run as
+        unprivileged UID/GID 65534 (nobody), with a writable temp HOME.
+        This result is NOT complete project/CI validation.
+        Outside this run (untested here):
+          - Ubuntu build/test CI paths
+          - ASan (AddressSanitizer/UBSan) CI path
+          - TSan (ThreadSanitizer) CI path
+          - ARM64 CI path
+          - Debian lint baseline (debian:stable LLVM/clang-tidy baseline)
+          - Alpine static/release/install CI path
+          - macOS CI path (Homebrew toolchain and lint)
+          - FreeBSD CI path
+          - OpenBSD CI path
+          - install/relocation CI paths (make install and moved-build checks)
+        The separate bounded CBMC model check is not run.
+        =============================
+        EOF
+        }
+
+        print_scope
+        # Setup requires root for pacman and toolchain installation.
+        scripts/install_deps.sh ci lint
+        command -v ruff
+        command -v ty
+        command -v setpriv
+
+        # Build artifacts and HOME must be writable by the unprivileged user.
+        chown -R 65534:65534 /work/build
+        mkdir -p /tmp/hax-home /tmp/hax-ruff-cache
+        chown 65534:65534 /tmp/hax-home /tmp/hax-ruff-cache
+
+        run_unprivileged() {
+            setpriv --reuid=65534 --regid=65534 --clear-groups \
+                env HOME=/tmp/hax-home "$@"
+        }
+
+        run_unprivileged make V=1
+        run_unprivileged make tests V=1
+        # Ruff defaults its cache to /work/.ruff_cache on the read-only checkout;
+        # export RUFF_CACHE_DIR outside it so setpriv/env inherit it.
+        export RUFF_CACHE_DIR=/tmp/hax-ruff-cache
+        run_unprivileged make lint V=1
+        printf '\nScoped checks passed. Scope reminder:\n'
+        print_scope
+volumes:
+  build:
+    name: hax-checks-build
