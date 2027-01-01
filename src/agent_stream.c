@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "agent_usage.h"
+#include "event_log.h"
 #include "item.h"
 #include "provider.h"
 #include "turn.h"
@@ -58,10 +59,18 @@ static int sink_on_event(const struct stream_event *event, void *user)
             stream->usage = *event->u.error.usage;
             attempt_log_record(&stream->attempts, event->u.error.usage, event->u.error.response);
         }
+        event_log_request_error(
+            event->u.error.http_status, event->u.error.kind,
+            event->u.error.retry_after_ms > 0 ? (long long)event->u.error.retry_after_ms : 0LL,
+            event->u.error.usage != NULL);
     } else if (event->kind == EV_RETRY) {
         attempt_log_retry(&stream->attempts, event->u.retry.usage, event->u.retry.delay_ms);
         if (event->u.retry.delay_ms > 0)
             stream->backoff_ms = event->u.retry.delay_ms;
+        event_log_request_retry(
+            event->u.retry.attempt, event->u.retry.max_attempts, event->u.retry.http_status,
+            event->u.retry.delay_ms > 0 ? (long long)event->u.retry.delay_ms : 0LL,
+            event->u.retry.usage != NULL);
     }
 
     if (sink->observer)
@@ -94,8 +103,17 @@ void agent_stream_request(struct agent_stream *stream, struct provider *provider
         .poll = poll,
         .poll_user = poll_user,
     };
-    provider->stream(provider, context, model, sink_on_event, &sink, poll ? sink_tick : NULL,
-                     &sink);
+    event_log_request_start(provider_stable_id(provider), model);
+    int rc = provider->stream(provider, context, model, sink_on_event, &sink,
+                              poll ? sink_tick : NULL, &sink);
+    enum event_log_request_outcome outcome = stream->assembly.state == TURN_DONE ? EL_REQ_DONE
+                                             : stream->assembly.state == TURN_FAILED
+                                                 ? EL_REQ_FAILED
+                                                 : EL_REQ_INCOMPLETE;
+    event_log_request_end(rc, outcome, stream->error_kind,
+                          stream->retry_after_ms > 0 ? (long long)stream->retry_after_ms : 0LL,
+                          (long long)stream->usage.input_tokens,
+                          (long long)stream->usage.output_tokens);
 }
 
 int agent_signal_stops(enum agent_signal signal, const struct turn *assembly)

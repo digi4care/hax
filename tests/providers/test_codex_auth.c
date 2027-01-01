@@ -10,6 +10,7 @@
 
 #include "config.h"
 #include "cred_store.h"
+#include "event_log.h"
 #include "harness.h"
 #include "provider.h"
 #include "store_fixtures.h"
@@ -670,6 +671,40 @@ static void close_codex_source(struct http_auth_source *src)
     unsetenv("https_proxy");
 }
 
+static int capture_begin_user_turn_stderr(struct http_auth_source *src, char *buf, size_t bufsz)
+{
+    int pipefd[2];
+    if (pipe(pipefd) != 0)
+        return -1;
+
+    fflush(stderr);
+    int saved = dup(STDERR_FILENO);
+    if (saved < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (dup2(pipefd[1], STDERR_FILENO) < 0) {
+        close(saved);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    close(pipefd[1]);
+
+    src->ops->begin_user_turn(src->state);
+    fflush(stderr);
+    int restore_rc = dup2(saved, STDERR_FILENO);
+    close(saved);
+
+    ssize_t n = read(pipefd[0], buf, bufsz - 1);
+    close(pipefd[0]);
+    if (restore_rc < 0 || n < 0)
+        return -1;
+    buf[n] = '\0';
+    return (int)n;
+}
+
 static int serving_acct_is(struct http_auth_source *src, const char *acct_id)
 {
     char *want = xasprintf("chatgpt-account-id: %s", acct_id);
@@ -1159,6 +1194,120 @@ static void test_round_robin_turn_cursor(void)
     for (int i = 0; i < 3; i++)
         free(keys[i]);
     close_codex_source(&src);
+}
+
+static void test_pinned_user_turn_ignores_invalid_strategy_warning(void)
+{
+    auth_home();
+    const char *emails[] = {"a@example.com", "b@example.com"};
+    const char *ids[] = {"W_a", "W_b"};
+    char *keys[2] = {0};
+    seed_pool(emails, ids, 2, 3600, keys);
+    config_set_override("accounts.strategy", NULL);
+    struct http_auth_source src = open_codex_source();
+    EXPECT(src.ops->pin_account(src.state, keys[1]) == 0);
+
+    size_t current = codex_auth_session_pool_current(src.state);
+    EXPECT(current == 1);
+    EXPECT_STR_EQ(src.ops->account_id(src.state), keys[1]);
+    EXPECT(serving_acct_is(&src, "W_b"));
+
+    setenv("HAX_ACCOUNTS_STRATEGY", "round_robin", 1);
+    unsetenv("HAX_EVENT_LOG");
+    EXPECT(event_log_is_enabled() == 0);
+
+    char stderr_buf[1024];
+    int captured = capture_begin_user_turn_stderr(&src, stderr_buf, sizeof(stderr_buf));
+    EXPECT(captured >= 0);
+    if (captured >= 0)
+        EXPECT(strstr(stderr_buf, "invalid value 'round_robin'") == NULL);
+
+    EXPECT(src.ops->is_hard_pinned(src.state) != 0);
+    EXPECT(codex_auth_session_pool_current(src.state) == current);
+    EXPECT_STR_EQ(src.ops->account_id(src.state), keys[1]);
+    EXPECT(serving_acct_is(&src, "W_b"));
+
+    char *event_dir = t_tempdir();
+    char *event_path = xasprintf("%s/events.jsonl", event_dir);
+    event_log_init(event_path);
+    EXPECT(event_log_is_enabled() != 0);
+
+    struct stat event_stat;
+    EXPECT(stat(event_path, &event_stat) == 0);
+    if (stat(event_path, &event_stat) == 0)
+        EXPECT((event_stat.st_mode & 07777) == 0600);
+
+    captured = capture_begin_user_turn_stderr(&src, stderr_buf, sizeof(stderr_buf));
+    EXPECT(captured >= 0);
+    if (captured >= 0)
+        EXPECT(strstr(stderr_buf, "invalid value 'round_robin'") == NULL);
+
+    EXPECT(src.ops->is_hard_pinned(src.state) != 0);
+    EXPECT(codex_auth_session_pool_current(src.state) == current);
+    EXPECT_STR_EQ(src.ops->account_id(src.state), keys[1]);
+    EXPECT(serving_acct_is(&src, "W_b"));
+
+    event_log_shutdown(0);
+    EXPECT(event_log_is_enabled() == 0);
+
+    FILE *event_file = fopen(event_path, "r");
+    EXPECT(event_file != NULL);
+    size_t rotate_records = 0;
+    if (event_file) {
+        char *line = NULL;
+        size_t capacity = 0;
+        ssize_t length;
+        while ((length = getline(&line, &capacity, event_file)) >= 0) {
+            json_error_t error;
+            json_t *record = json_loadb(line, (size_t)length, JSON_REJECT_DUPLICATES, &error);
+            EXPECT(record != NULL);
+            if (!json_is_object(record)) {
+                json_decref(record);
+                continue;
+            }
+
+            json_t *event = json_object_get(record, "event");
+            if (json_is_string(event) && strcmp(json_string_value(event), "pool.rotate") == 0) {
+                rotate_records++;
+                json_t *data = json_object_get(record, "data");
+                EXPECT(json_is_object(data));
+                if (json_is_object(data)) {
+                    EXPECT(json_object_size(data) == 8);
+                    json_t *pool_kind = json_object_get(data, "pool_kind");
+                    json_t *strategy = json_object_get(data, "strategy");
+                    json_t *outcome = json_object_get(data, "outcome");
+                    json_t *reason = json_object_get(data, "reason");
+                    json_t *from_slot = json_object_get(data, "from_slot");
+                    json_t *to_slot = json_object_get(data, "to_slot");
+                    json_t *pool_size = json_object_get(data, "pool_size");
+                    json_t *pinned = json_object_get(data, "pinned");
+                    EXPECT(json_is_string(pool_kind) &&
+                           strcmp(json_string_value(pool_kind), "codex") == 0);
+                    EXPECT(json_is_string(strategy) &&
+                           strcmp(json_string_value(strategy), "failover") == 0);
+                    EXPECT(json_is_string(outcome) &&
+                           strcmp(json_string_value(outcome), "skipped") == 0);
+                    EXPECT(json_is_string(reason) &&
+                           strcmp(json_string_value(reason), "hard_pin") == 0);
+                    EXPECT(json_is_integer(from_slot) && json_integer_value(from_slot) == 1);
+                    EXPECT(json_is_integer(to_slot) && json_integer_value(to_slot) == 1);
+                    EXPECT(json_is_integer(pool_size) && json_integer_value(pool_size) == 2);
+                    EXPECT(json_is_true(pinned));
+                }
+            }
+            json_decref(record);
+        }
+        EXPECT(ferror(event_file) == 0);
+        free(line);
+        EXPECT(fclose(event_file) == 0);
+    }
+    EXPECT(rotate_records == 1);
+
+    unsetenv("HAX_ACCOUNTS_STRATEGY");
+    close_codex_source(&src);
+    free(event_path);
+    free(keys[0]);
+    free(keys[1]);
 }
 
 /* T-RR-02: global accounts.strategy (or HAX_ACCOUNTS_STRATEGY env) selects round-robin for the
@@ -2796,5 +2945,6 @@ int main(void)
     test_codex_preferred_case1_case2_exact();
     test_codex_preferred_d3_missing_and_unavailable();
     test_codex_d_cursor_and_hard_pin_gates();
+    test_pinned_user_turn_ignores_invalid_strategy_warning();
     T_REPORT();
 }

@@ -10,6 +10,7 @@
 #include "cli.h"
 #include "config.h"
 #include "diag.h"
+#include "event_log.h"
 #include "md_cli.h"
 #include "oneshot.h"
 #include "provider.h"
@@ -182,6 +183,7 @@ static int report_usage(const struct cli_options *options)
 static void initialize_run_services(const char *resume_path)
 {
     trace_init();
+    event_log_init(config_str("event_log"));
     transcript_log_init();
     session_prune_start(resume_path);
 }
@@ -269,6 +271,7 @@ cleanup_curl:
     catalog_shutdown();
     curl_global_cleanup();
 cleanup_config:
+    event_log_shutdown(result);
     config_free();
     free(prompt);
     free(resume_path);

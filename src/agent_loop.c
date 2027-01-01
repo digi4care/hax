@@ -10,6 +10,7 @@
 #include "agent_tool.h"
 #include "agent_usage.h"
 #include "compact.h"
+#include "event_log.h"
 #include "item.h"
 #include "model_meta.h"
 #include "provider.h"
@@ -337,8 +338,9 @@ static void loop_run_active(const struct agent_loop_params *params,
              * the loop's established checkpoints; consult the process interrupt latch here. */
             long turn_context_limit = model_meta_context(turn_route.provider, turn_route.model);
             int rejected_for_size = agent_stream_rejected_for_size(&loop_turn, turn_context_limit);
-            if (!rejected_for_size && agent_interrupt_signal() == AGENT_SIGNAL_NONE &&
-                !turn_has_visible_output(&loop_turn.assembly)) {
+            int gate_interrupted = agent_interrupt_signal() != AGENT_SIGNAL_NONE;
+            int gate_visible = turn_has_visible_output(&loop_turn.assembly);
+            if (!rejected_for_size && !gate_interrupted && !gate_visible) {
                 /* Advance clears session->serving and frees the model/model_label strings
                  * turn_route borrows when already serving a fallback route; keep owned copies
                  * so failed EV_RETRY/EV_PROVIDER_ERROR attempt usage lands on the failed route. */
@@ -362,6 +364,7 @@ static void loop_run_active(const struct agent_loop_params *params,
                     agent_stream_destroy(&loop_turn);
                     free(failed_model);
                     free(failed_label);
+                    event_log_turn_fallback_gate(EL_GATE_ADVANCE_TRIED);
                     turn_n--;
                     continue;
                 }
@@ -397,16 +400,27 @@ static void loop_run_active(const struct agent_loop_params *params,
                 enum loop_compaction compaction = loop_compact(params, result, COMPACT_OVERFLOW);
                 if (compaction != LOOP_COMPACT_FAILED) {
                     free(error_message);
-                    if (compaction == LOOP_COMPACT_STOPPED)
+                    if (compaction == LOOP_COMPACT_STOPPED) {
+                        event_log_turn_fallback_gate(EL_GATE_SIZE_TERMINAL);
                         return;
+                    }
                     /* The retry re-issues this turn, outside max_turns. */
                     result->abort_marker_placed = 0;
+                    event_log_turn_fallback_gate(EL_GATE_SIZE_COMPACT);
                     turn_n--;
                     continue;
                 }
             }
             result->error_message = error_message;
             result->outcome = AGENT_LOOP_PROVIDER_ERROR;
+            enum event_log_gate_outcome gate_outcome = EL_GATE_TERMINAL_ERROR;
+            if (rejected_for_size)
+                gate_outcome = EL_GATE_SIZE_TERMINAL;
+            else if (gate_interrupted)
+                gate_outcome = EL_GATE_CANCELLED;
+            else if (gate_visible)
+                gate_outcome = EL_GATE_NO_REPLAY_VISIBLE;
+            event_log_turn_fallback_gate(gate_outcome);
             return;
         }
         accepted_since_recovery++;
@@ -538,6 +552,14 @@ void agent_loop_run(const struct agent_loop_params *params, struct agent_loop_re
             provider_begin_user_turn(params->provider);
     }
     user_turn_begun_by_frontend = 0;
+    struct route_view turn_route = agent_session_serving_view(params->session, params->provider);
+    int serving = params->session->serving.active != 0;
+    const char *prov_id =
+        turn_route.provider_id
+            ? turn_route.provider_id
+            : (turn_route.provider ? provider_stable_id(turn_route.provider) : NULL);
+    event_log_turn_begin(params->continued != 0, prov_id, turn_route.model, serving,
+                         serving ? params->session->serving.chain_index : -1);
     loop_run_active(params, result);
     keepawake_release();
 }

@@ -3,12 +3,15 @@
 it ends; the next send compacts first, then answers from the compacted context. A request the
 provider rejects as too large is compacted and sent again."""
 
+import json
+
 import harness
 
 
 def test_compacts_before_next_send() -> None:
     """The over-threshold reply ends at the prompt; the summary runs only once a new message
     is sent, ahead of its answer."""
+    event_path = harness.scratch_dir() / "compact-events.jsonl"
     term = harness.Terminal(
         """
         text First answer.
@@ -22,7 +25,7 @@ def test_compacts_before_next_send() -> None:
         usage in=100 out=10
         end-turn
         """,
-        extra_env={"HAX_CONTEXT_LIMIT": "1000"},
+        extra_env={"HAX_CONTEXT_LIMIT": "1000", "HAX_EVENT_LOG": str(event_path)},
     )
     term.wait_for("❯")
     term.type("first")
@@ -65,6 +68,20 @@ def test_compacts_before_next_send() -> None:
 
         ❯
         """
+    )
+    records = [json.loads(line) for line in event_path.read_text(encoding="utf-8").splitlines()]
+    compact_records = [
+        record for record in records if record["event"] in {"compact.start", "compact.end"}
+    ]
+    compact_events = [
+        (record["event"], record["data"].get("reason"), record["data"].get("outcome"))
+        for record in compact_records
+    ]
+    harness.expect(
+        compact_events
+        == [("compact.start", "threshold", None), ("compact.end", "threshold", "complete")],
+        f"successful threshold compaction emits its paired start and completion records: "
+        f"{compact_events!r}",
     )
 
 

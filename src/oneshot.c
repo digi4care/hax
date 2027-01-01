@@ -18,12 +18,14 @@
 #include "compact.h"
 #include "config.h"
 #include "diag.h"
+#include "event_log.h"
 #include "item.h"
 #include "model_meta.h"
 #include "provider.h"
 #include "provider_fallback.h"
 #include "session.h"
 #include "transcript.h"
+#include "providers/http_provider.h"
 #include "render/markdown.h"
 #include "render/md_print.h"
 #include "system/clock.h"
@@ -298,6 +300,22 @@ static int open_session(struct oneshot_state *state, const struct hax_opts *opti
                                               session->model_label, session->effort,
                                               config_str("preset"), provider_account_id(provider));
     }
+    enum event_log_pool_kind pk = EL_POOL_NONE;
+    switch (http_provider_pool_kind(provider)) {
+    case HTTP_PROVIDER_POOL_CODEX:
+        pk = EL_POOL_CODEX;
+        break;
+    case HTTP_PROVIDER_POOL_ENV:
+        pk = EL_POOL_ENV;
+        break;
+    case HTTP_PROVIDER_POOL_STORE:
+        pk = EL_POOL_STORE;
+        break;
+    default:
+        break;
+    }
+    event_log_session_init(provider_stable_id(provider), session->model, pk,
+                           state->session_log != NULL, options->resume_path != NULL);
     return 0;
 }
 

@@ -9,6 +9,10 @@ notes (see [docs/releasing.md](docs/releasing.md)).
 
 ### Added
 
+- Opt-in `HAX_EVENT_LOG` (or the `event_log` config setting) appends structured workflow
+  events for requests, compaction, cross-provider fallback, and account-pool rotation and
+  failover to an owner-only `0600` JSONL file, excluding prompts, tool payloads, credentials,
+  and error text. See [docs/configuration.md](docs/configuration.md#workflow-event-log).
 - Optional `provider_fallbacks` chains in `config.json` fail over in order across provider/model
   routes you list explicitly (exact `provider/model` or `provider/*` selectors). Fallback runs
   after local retries and account-pool handling — or before sending when the primary has no usable

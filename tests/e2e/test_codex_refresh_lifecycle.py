@@ -148,6 +148,7 @@ def _run_subcases(label: str, cases: list[tuple[str, Callable[[], Any]]]) -> Non
 # ---- R1: T-RTX-02 unpinned rejected refresh must NOT delete A ----
 def _r1_subcase(status: int, code: str) -> None:
     home, workdir = harness.make_home()
+    event_path = workdir / "auth-events.jsonl"
     with fake_codex.FakeCodex(home, mode="ok") as fake:
         before_keys = _seed_three(fake, home)
         before_snap = pool_store.snapshot_accounts(home)
@@ -158,9 +159,9 @@ def _r1_subcase(status: int, code: str) -> None:
         fake.token_status = status
         fake.token_payload = {"error": code}
 
-        term = harness.Terminal(
-            "", home=home, workdir=workdir, extra_env=_env(home, fake), size=(140, 40)
-        )
+        env = _env(home, fake)
+        env["HAX_EVENT_LOG"] = str(event_path)
+        term = harness.Terminal("", home=home, workdir=workdir, extra_env=env, size=(140, 40))
         try:
             term.wait_for("❯", timeout=10)
             _ok_turn, pane = _prompt(term, f"trigger-{code}", want_hello=False, timeout=10)
@@ -185,6 +186,20 @@ def _r1_subcase(status: int, code: str) -> None:
             problems.append(
                 f"/accounts list shows {emails_in_list}/3 emails (rows={rows}):\n{list_text}"
             )
+        records = (
+            [json.loads(line) for line in event_path.read_text(encoding="utf-8").splitlines()]
+            if event_path.exists()
+            else []
+        )
+        if not any(
+            record["event"] == "pool.auth_recover"
+            and record["data"]["stage"] == "stream_recover"
+            and record["data"]["outcome"] == "switched_sibling"
+            and record["data"]["from_slot"] == 0
+            and record["data"]["to_slot"] in {1, 2}
+            for record in records
+        ):
+            problems.append("event log omits the rejected-refresh switch to a healthy sibling")
         combined = pane + "\n" + list_text
         if "codex is not logged in" in combined:
             problems.append(

@@ -11,6 +11,7 @@
 #include "agent_stream.h"
 #include "config.h"
 #include "diag.h"
+#include "event_log.h"
 #include "model_meta.h"
 #include "provider.h"
 #include "select.h"
@@ -349,12 +350,20 @@ void provider_fallback_begin_user_turn(struct agent_session *session, struct pro
         } else if (session->model) {
             primary_back = !find_primary_cooldown(pid, session->model);
         }
-        if (!primary_back)
+        if (!primary_back) {
+            event_log_fallback_turn_reset(EL_RESET_STAYED, session->serving.chain_index,
+                                          session->serving.unpinned, session->serving.provider_id,
+                                          session->serving.model);
             return; /* stay on the active fallback through this user turn and its tool loops */
+        }
+        int from_index = session->serving.chain_index;
+        int from_unpinned = session->serving.unpinned;
         agent_session_clear_serving(session);
         /* Re-warm the configured primary model on return: a same-provider fallback target may
          * have replaced the model report on the shared provider instance. */
         model_meta_refresh(primary, session->model);
+        event_log_fallback_turn_reset(EL_RESET_RETURNED, from_index, from_unpinned,
+                                      provider_stable_id(primary), session->model);
     }
 
     provider_fallback_preflight(session, primary);
@@ -362,20 +371,35 @@ void provider_fallback_begin_user_turn(struct agent_session *session, struct pro
 
 void provider_fallback_preflight(struct agent_session *session, struct provider *primary)
 {
-    if (!session || !primary || session->serving.active || !session->model || !*session->model)
+    if (!session || !primary)
         return;
+    if (session->serving.active) {
+        event_log_fallback_preflight(EL_PF_ACTIVE_SERVING, -1, session->serving.chain_index,
+                                     session->serving.provider_id, session->serving.model, 0);
+        return;
+    }
+    if (!session->model || !*session->model) {
+        event_log_fallback_preflight(EL_PF_NO_MODEL, -1, -1, NULL, NULL, 0);
+        return;
+    }
 
     const char *pid = primary_provider_key(session, primary);
     const struct provider_def *primary_def = provider_find(pid);
-    if (!primary_def || provider_available(primary_def, NULL))
+    if (!primary_def)
+        return;
+    if (provider_available(primary_def, NULL)) {
+        event_log_fallback_preflight(EL_PF_PRIMARY_AVAILABLE, -1, -1, NULL, NULL, 0);
         return; /* valid primary has a usable credential: send to primary */
+    }
 
     struct chain_target *targets = NULL;
     int count = resolve_chain(session, pid, &targets);
     if (count <= 0) {
         free_chain(targets, 0);
+        event_log_fallback_preflight(EL_PF_EMPTY_OR_INVALID_CHAIN, count, -1, NULL, NULL, 0);
         return;
     }
+    int selected_idx = -1;
     for (int i = 0; i < count; i++) {
         const struct provider_def *def = provider_find(targets[i].provider_id);
         if (!def || !provider_available(def, NULL))
@@ -384,9 +408,19 @@ void provider_fallback_preflight(struct agent_session *session, struct provider 
         if (!instance)
             continue;
         set_serving_route(session, instance, targets[i].model, 1, (int)i);
+        selected_idx = i;
         break;
     }
     free_chain(targets, count);
+    int to_index = session->serving.active ? session->serving.chain_index : -1;
+    const char *to_provider = session->serving.active ? session->serving.provider_id : NULL;
+    const char *to_model = session->serving.active ? session->serving.model : NULL;
+    if (selected_idx >= 0)
+        event_log_fallback_preflight(EL_PF_SELECTED_TARGET, count, to_index, to_provider, to_model,
+                                     selected_idx);
+    else
+        event_log_fallback_preflight(EL_PF_NO_AVAILABLE_TARGET, count, to_index, to_provider,
+                                     to_model, count);
 }
 
 int provider_fallback_advance_on_error(struct agent_session *session, struct provider *primary,
@@ -396,6 +430,8 @@ int provider_fallback_advance_on_error(struct agent_session *session, struct pro
         return 0;
 
     const char *pid = primary_provider_key(session, primary);
+    int was_active = session->serving.active != 0;
+    int from_index = was_active ? session->serving.chain_index : -1;
 
     struct chain_target *targets = NULL;
     int count = resolve_chain(session, pid, &targets);
@@ -404,11 +440,17 @@ int provider_fallback_advance_on_error(struct agent_session *session, struct pro
         free_chain(targets, 0);
         if (count < 0)
             agent_session_clear_serving(session);
+        event_log_fallback_advance(
+            count < 0 ? EL_ADV_INVALID_CHAIN : EL_ADV_EMPTY_CHAIN, count, 0, from_index,
+            session->serving.active ? session->serving.chain_index : -1,
+            session->serving.active ? session->serving.provider_id : NULL,
+            session->serving.active ? session->serving.model : NULL, 0, 0, 0);
         return 0;
     }
 
     int start_index = 0;
     int unpinned = 0;
+    long cooldown_val = 0;
     if (session->serving.active) {
         start_index = session->serving.chain_index + 1;
         unpinned = session->serving.unpinned;
@@ -416,8 +458,8 @@ int provider_fallback_advance_on_error(struct agent_session *session, struct pro
         long backoff = stream && stream->retry_after_ms > 0
                            ? stream->retry_after_ms
                            : (stream && stream->backoff_ms > 0 ? stream->backoff_ms : 0);
-        record_primary_cooldown(pid, session->model,
-                                backoff > 0 ? backoff : FALLBACK_DEFAULT_COOLDOWN_MS);
+        cooldown_val = backoff > 0 ? backoff : FALLBACK_DEFAULT_COOLDOWN_MS;
+        record_primary_cooldown(pid, session->model, cooldown_val);
     }
     int selected = 0;
     for (int i = start_index; i < count; i++) {
@@ -432,6 +474,17 @@ int provider_fallback_advance_on_error(struct agent_session *session, struct pro
         break;
     }
     free_chain(targets, count);
+    int to_index = session->serving.active ? session->serving.chain_index : -1;
+    int skipped = 0;
+    if (selected && to_index >= start_index)
+        skipped = to_index - start_index;
+    else if (!selected && count > start_index)
+        skipped = count - start_index;
+    event_log_fallback_advance(selected ? EL_ADV_SELECTED : EL_ADV_EXHAUSTED_TARGETS, count,
+                               start_index, from_index, to_index,
+                               session->serving.active ? session->serving.provider_id : NULL,
+                               session->serving.active ? session->serving.model : NULL, !was_active,
+                               !was_active ? cooldown_val : 0, skipped);
     return selected;
 }
 

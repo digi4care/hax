@@ -45,6 +45,7 @@ static const struct env_override FIXED_OVERRIDES[] = {
     /* A nested hax would truncate and then share the parent's live logs. */
     {"HAX_TRACE", "HAX_TRACE="},
     {"HAX_TRANSCRIPT", "HAX_TRANSCRIPT="},
+    {"HAX_EVENT_LOG", "HAX_EVENT_LOG="},
 };
 
 void bash_env_set_selection(const char *provider, const char *model, const char *effort)

@@ -80,6 +80,8 @@ enum codex_rotation_strategy {
 enum codex_rotation_strategy codex_rotation_strategy_current(void);
 /* Route strategy: `<prefix>.accounts.strategy` overriding global accounts.strategy. */
 enum codex_rotation_strategy codex_rotation_strategy_for(const char *config_prefix);
+/* Same route strategy resolution without the invalid-value warning (diagnostic metadata). */
+enum codex_rotation_strategy codex_rotation_strategy_for_quiet(const char *config_prefix);
 
 enum codex_accounts_action {
     CODEX_ACCOUNTS_LIST,
