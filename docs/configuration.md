@@ -398,6 +398,126 @@ rarely report a light background reliably, so set `light` explicitly if auto det
 | `session_retention_days` | `HAX_SESSION_RETENTION_DAYS` | `30` | Remove inactive sessions after N days; `0` keeps them. |
 | `transcript` | `HAX_TRANSCRIPT` | — | Mirror the Ctrl-T transcript to a file. |
 | `trace` | `HAX_TRACE` | — | Write an HTTP/SSE diagnostic trace. |
+| `event_log` | `HAX_EVENT_LOG` | unset (off) | Append structured, payload-free workflow events to a JSONL file; see [Workflow event log](#workflow-event-log). |
+
+### Workflow event log
+
+Set `HAX_EVENT_LOG` (or `event_log` in `config.json`) to a log file path to record a
+versioned JSONL event stream of provider requests and retries, compaction, cross-provider
+fallback decisions, and account-pool rotation, failover, and authentication recovery. The
+logger is off by default; leaving `HAX_EVENT_LOG` unset or setting it to an empty string
+opens or creates nothing. Enabling it only observes decisions and never changes provider
+selection, retries, fallback, or round-robin outcomes.
+
+For safe observation without conversation or wire dumps, also set `HAX_NO_SESSION=1` and keep
+`HAX_TRACE` and `HAX_TRANSCRIPT` unset or empty (and `trace`/`transcript` unset in
+`config.json`). `HAX_NO_SESSION=1` skips new session files and prompt-history writes, so runs
+from that session are not resumable later, and it leaves existing sessions untouched. Leaving
+`HAX_TRACE` and `HAX_TRANSCRIPT` off prevents the separate trace and transcript files from
+recording HTTP traffic and full conversation content; `app.start` only records their on/off
+booleans (`trace_on`, `transcript_on`) and the `no_session` mode (`off`/`on`/`auto`), never
+paths. Bash-tool child processes receive `HAX_EVENT_LOG=` (empty), alongside cleared
+trace/transcript variables, so a nested `hax` started by a tool does not write into the
+parent's log unless you opt that child in yourself.
+
+```sh
+HAX_NO_SESSION=1 \
+HAX_EVENT_LOG="$HOME/.local/state/hax-new-v2/events.jsonl" \
+hax-new-v2 -p "your prompt"
+```
+
+For a standard `hax` binary, use `hax` in place of `hax-new-v2` and any parent directory you
+created yourself. The `hax-new-v2` installation creates `~/.local/state/hax-new-v2` with mode
+`0700` for these observation logs. The logger itself never creates parent directories: if
+the directory does not exist, opening fails and logging is disabled. Prefer a fresh file path
+for each observation run.
+
+**File safety and permissions.** The sink is append-only and never truncates or rotates
+an existing file. Create or rotate files only while hax is stopped, and keep them private:
+
+- **New files** are created exclusively with mode `0600` (owner read/write only) and verified
+  to be a regular file owned by your effective user, with exactly one hard link and exact
+  `0600` permissions even under a restrictive umask.
+- **Pre-existing files** are accepted only if they are regular files owned by your effective
+  user with exactly one hard link and exact permissions `0600` — no group or other bits, and
+  no setuid, setgid, or sticky bits. A pre-existing `0644` file is refused, not repaired: its
+  contents and permissions are left unchanged.
+- **Symlinks, pipes, and special files:** a symbolic link in the final path component is
+  refused, and named pipes (FIFOs), sockets, and devices are refused without blocking or
+  writing. Symbolic links in parent directories are followed as usual, and parent directory
+  permissions are not checked — a user-owned `0700` parent directory is recommended.
+
+Opening or writing the log never aborts or changes the outcome of your run. On an open
+refusal (missing parent, unsafe target, wrong permissions or ownership, or an unwritable
+file), hax prints one fixed warning to stderr and disables the logger for the rest of the
+process without writing any events. On a non-terminal stderr its exact line is:
+
+```text
+hax: cannot open event log; logging disabled
+```
+
+On a terminal stderr, ANSI color codes may surround that text. If a write fails mid-run, hax
+prints `hax: event log write failed; logging disabled` once and latches the logger off.
+Neither warning includes the file path or an operating-system or provider error string.
+Complete newline-terminated records written before a write failure stay valid, though a
+partial unterminated fragment can remain at the end of the file.
+
+Multiple concurrent hax processes can append to the same path (there is no cross-process
+file lock); records separate by `run`, but separate paths per run are easier to inspect.
+
+**What is recorded and what is excluded.** Each line is one compact JSON object with nine
+fixed envelope fields: `v` (`1`), `run` (a random 32-character hex identifier per process,
+not a session ID), `seq` (per-run sequence number starting at 1), `ts_ms` (Unix wall-clock
+milliseconds), `mono_ms` (monotonic milliseconds since logger start), `level` (`info`, `warn`,
+or `error`), `event`, `turn` (a
+counter that advances on new non-continued user turns and is `0` before the first one; some
+pre-turn fallback or rotation records can precede `turn.begin` and carry the prior value),
+and `data` with a fixed key set for that event. `app.exit` is written on normal shutdown; a
+run killed by a signal may end without it. Exactly 18 event names exist:
+
+| Area | Event names |
+| --- | --- |
+| Process, session, turn | `app.start`, `app.exit`, `session.init`, `turn.begin` |
+| Compaction | `compact.start`, `compact.end` |
+| Model requests | `request.start`, `request.retry`, `request.error`, `request.end` |
+| Cross-provider fallback | `turn.fallback_gate`, `fallback.turn_reset`, `fallback.preflight`, `fallback.advance` |
+| Account pools | `pool.rotate`, `pool.failover`, `pool.auth_recover`, `pool.pin` |
+
+`data` holds only closed enum strings, booleans, and numbers — such as HTTP status codes,
+closed error categories (for example `context_overflow` or `length_limit`), retry and cooldown
+delays, token counts, chain and pool indices and sizes, `pool_kind` (`none`, `codex`, `env`,
+or `store`), and the OS process ID (`pid`) on `app.start` — plus bounded provider and model
+identifiers. Provider IDs are 1–64 ASCII characters starting with a letter or digit and
+otherwise drawn from `A-Z`, `a-z`, `0-9`, `.`, `_`, `-`. Model IDs are 1–128 bytes of those
+characters plus `:`, `/`, and `+`, never containing `//` or `://`. Any provider or model value
+that fails those rules is written as JSON `null`, never truncated. Pool slot numbers are
+positions in your configured pool, not account identifiers. Fallback preflight logs all six
+outcomes, including routine non-switching checks (`primary_available`, `active_serving`), so
+not every `fallback.*` record indicates a failure.
+
+The event JSONL never contains prompts, completions, reasoning, tool arguments or results,
+HTTP or SSE request/response bodies, headers, or query strings, endpoint URLs, credentials or
+other secrets, account emails or account IDs, file paths (including the log's own path),
+session IDs, or free-form provider error messages. Two limits remain:
+
+- Provider error text and account-switch notices still appear in ordinary terminal or stderr
+  diagnostics. Those diagnostics are outside this schema and are not copied into the event
+  JSONL; do not confuse a clean event log with a clean terminal capture.
+- Bounded identifiers and timing metadata are not anonymous by themselves: a custom model
+  slug made of allowed ASCII characters passes the model-ID rule, timestamps and process IDs
+  reveal when runs happened, and someone who knows your pool order can associate slot indices
+  with pool members. Treat the JSONL as private operational metadata.
+
+**Inspecting a log.** Use `jq` (or any JSON-lines reader) on complete lines; `fromjson?` skips an unterminated
+trailing fragment after a disk-full or file-size failure:
+
+```sh
+jq -c . "$HOME/.local/state/hax-new-v2/events.jsonl"
+jq -c 'select(.level != "info")' \
+  "$HOME/.local/state/hax-new-v2/events.jsonl"
+jq -R 'fromjson? | select(.)' \
+  "$HOME/.local/state/hax-new-v2/events.jsonl"
+```
 
 ### Model metadata
 

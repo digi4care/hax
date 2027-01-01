@@ -42,6 +42,16 @@ change also explains a cache read dropping to zero on the line above. After the 
 served the request: the model the response named when it differs from the one asked for, such as
 an alias resolving to a dated snapshot, and the upstream endpoint a provider routed to.
 
+## Workflow event log
+
+Set `HAX_EVENT_LOG` to append structured workflow JSONL for requests, compaction,
+cross-provider fallback, and account-pool rotation and failover without prompts, tool
+payloads, or upstream error text. For observation without session or transcript capture,
+launch with `HAX_NO_SESSION=1` and leave `HAX_TRACE` and `HAX_TRANSCRIPT` unset. See
+[Workflow event log](./configuration.md#workflow-event-log) for file permission requirements,
+the exact refusal and write-failure warnings, privacy boundaries, and `jq` inspection
+examples.
+
 ## Ctrl-T transcript view
 
 In the REPL, press Ctrl-T to open the current transcript in `$PAGER`. This is an in-memory view

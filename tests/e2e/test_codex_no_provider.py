@@ -35,6 +35,7 @@ def _run_fake_oauth_picker(term: harness.Terminal, email: str) -> None:
 
 def test_fresh_empty_codex_survives_recording_and_accounts_add_attaches_provider() -> None:
     home, workdir = harness.make_home()
+    event_path = workdir / "events.jsonl"
     email, account_id = "first@example.com", "acct-first"
     with fake_codex.FakeCodex(home, mode="ok") as fake:
         fake.queue_identities([(email, account_id)])
@@ -47,6 +48,7 @@ def test_fresh_empty_codex_survives_recording_and_accounts_add_attaches_provider
                 "HAX_MODEL": "gpt-5",
                 # Session recording explicitly ENABLED (the SIGSEGV trigger in .16).
                 "HAX_NO_SESSION": "0",
+                "HAX_EVENT_LOG": str(event_path),
             }
         )
         assert env.get("HAX_NO_SESSION") != "1"
@@ -101,6 +103,16 @@ def test_fresh_empty_codex_survives_recording_and_accounts_add_attaches_provider
         harness.expect(
             bool(recorded),
             f"no session jsonl recorded under {home / 'state'} despite HAX_NO_SESSION=0",
+        )
+        harness.expect(event_path.is_file(), "event logger created the configured JSONL file")
+        event_log = event_path.read_bytes()
+        harness.expect(event_log.endswith(b"\n"), "event log ends with a complete JSONL record")
+        event_records = [json.loads(line) for line in event_log.splitlines()]
+        session_init = [record for record in event_records if record["event"] == "session.init"]
+        harness.expect(bool(session_init), f"event log contains no session.init: {event_records!r}")
+        harness.expect(
+            any(record["data"]["provider"] is None for record in session_init),
+            f"no session.init has provider=null: {session_init!r}",
         )
 
 

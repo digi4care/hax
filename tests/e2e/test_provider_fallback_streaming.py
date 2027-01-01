@@ -400,12 +400,17 @@ def test_banked_usage_retry_and_error_primary_kept_attributed_on_fallback() -> N
             "prim": {"m-a": {"cost": {"input": 10.0, "output": 100.0}}},
             "back1": {"m-b": {"cost": {"input": 1.0, "output": 2.0}}},
         }
+        event_path = home / "event-log.jsonl"
         res = fb.run_hax(
             home,
             home / "wd",
             cfg,
             session=True,
-            extra_env={"HAX_HTTP_MAX_RETRIES": "1", "HAX_HTTP_RETRY_BASE": "20ms"},
+            extra_env={
+                "HAX_HTTP_MAX_RETRIES": "1",
+                "HAX_HTTP_RETRY_BASE": "20ms",
+                "HAX_EVENT_LOG": str(event_path),
+            },
         )
         harness.expect(
             res.returncode == 0 and "BACKUP_ANSWER_AFTER_BANKED_PRIMARY_FAILURE" in res.stdout,
@@ -415,6 +420,33 @@ def test_banked_usage_retry_and_error_primary_kept_attributed_on_fallback() -> N
         harness.expect(
             len(fb.chat_posts(fv, "prim")) == 2 and len(fb.chat_posts(fv, "back1")) == 1,
             "two failed primary HTTP attempts then one successful backup request",
+        )
+        records = [json.loads(line) for line in event_path.read_text(encoding="utf-8").splitlines()]
+        primary_starts = [
+            record
+            for record in records
+            if record["event"] == "request.start" and record["data"]["provider"] == "prim"
+        ]
+        primary_retries = [
+            record
+            for record in records
+            if record["event"] == "request.retry" and record["data"]["provider"] == "prim"
+        ]
+        primary_ends = [
+            record
+            for record in records
+            if record["event"] == "request.end" and record["data"]["provider"] == "prim"
+        ]
+        harness.expect(
+            len(primary_starts) == len(primary_retries) == len(primary_ends) == 1
+            and primary_starts[0]["data"]["req"]
+            == primary_retries[0]["data"]["req"]
+            == primary_ends[0]["data"]["req"]
+            and primary_starts[0]["seq"] < primary_retries[0]["seq"] < primary_ends[0]["seq"],
+            (
+                "the midstream retry is logged once inside its matching request lifecycle: "
+                f"{(primary_starts, primary_retries, primary_ends)!r}"
+            ),
         )
         paths = fb.session_paths(home)
         harness.expect(len(paths) == 1, f"one session log expected: {paths}")

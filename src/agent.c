@@ -19,6 +19,7 @@
 #include "compact.h"
 #include "config.h"
 #include "diag.h"
+#include "event_log.h"
 #include "file_mention.h"
 #include "history.h"
 #include "item.h"
@@ -31,6 +32,7 @@
 #include "slash.h"
 #include "transcript.h"
 #include "xalloc.h"
+#include "providers/http_provider.h"
 #include "providers/registry.h"
 #include "render/disp.h"
 #include "render/footer.h"
@@ -1189,6 +1191,23 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options)
             agent_provider_log_name(current_provider), session.model, session.model_label,
             session.effort, config_str("preset"), provider_account_id(current_provider));
     }
+    enum event_log_pool_kind pk = EL_POOL_NONE;
+    switch (http_provider_pool_kind(current_provider)) {
+    case HTTP_PROVIDER_POOL_CODEX:
+        pk = EL_POOL_CODEX;
+        break;
+    case HTTP_PROVIDER_POOL_ENV:
+        pk = EL_POOL_ENV;
+        break;
+    case HTTP_PROVIDER_POOL_STORE:
+        pk = EL_POOL_STORE;
+        break;
+    default:
+        break;
+    }
+    event_log_session_init(current_provider ? provider_stable_id(current_provider) : NULL,
+                           session.model, pk, state.session_log != NULL,
+                           options->resume_path != NULL);
     struct input *input = input_new();
     /* Prompt recall is scoped like sessions and remains readable when recording is disabled. */
     char *cwd = getcwd(NULL, 0);

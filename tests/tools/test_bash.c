@@ -820,23 +820,24 @@ static void test_bash_subagent_env(void)
     setenv("HAX_PRESET", "parent-preset", 1);
     setenv("HAX_TRACE", "/tmp/parent.trace", 1);
     setenv("HAX_TRANSCRIPT", "/tmp/parent.transcript", 1);
+    setenv("HAX_EVENT_LOG", "/tmp/parent.events.jsonl", 1);
     bash_env_set_selection("mock", "m-1", NULL);
     char *out = call_bash("echo p=$HAX_PROVIDER; echo m=$HAX_MODEL; "
                           "echo e=$HAX_EFFORT; echo ps=$HAX_PRESET; "
                           "echo d=$HAX_SUBAGENT_DEPTH; echo tr=$HAX_TRACE; "
-                          "echo tl=$HAX_TRANSCRIPT");
-    char *want = xasprintf("p=mock\nm=m-1\ne=\nps=\n%str=\ntl=\n", depth_expect);
+                          "echo tl=$HAX_TRANSCRIPT; echo el=$HAX_EVENT_LOG");
+    char *want = xasprintf("p=mock\nm=m-1\ne=\nps=\n%str=\ntl=\nel=\n", depth_expect);
     EXPECT_STR_EQ(out, want);
     free(want);
     free(out);
 
     /* Clearing the export reverts the selection vars to raw passthrough; the depth marker and the
-     * trace/transcript clearing are unconditional (a nested hax truncates those paths at startup —
-     * inheriting them would destroy this process's live logs). */
+     * trace/transcript/event-log clearing are unconditional. A nested hax could truncate the trace
+     * or transcript or interleave with the parent's live event log. */
     bash_env_set_selection(NULL, NULL, NULL);
     out = call_bash("echo p=$HAX_PROVIDER; echo ps=$HAX_PRESET; echo d=$HAX_SUBAGENT_DEPTH; "
-                    "echo tr=$HAX_TRACE; echo tl=$HAX_TRANSCRIPT");
-    want = xasprintf("p=parent-provider\nps=parent-preset\n%str=\ntl=\n", depth_expect);
+                    "echo tr=$HAX_TRACE; echo tl=$HAX_TRANSCRIPT; echo el=$HAX_EVENT_LOG");
+    want = xasprintf("p=parent-provider\nps=parent-preset\n%str=\ntl=\nel=\n", depth_expect);
     EXPECT_STR_EQ(out, want);
     free(want);
     free(out);
@@ -847,6 +848,7 @@ static void test_bash_subagent_env(void)
     unsetenv("HAX_PRESET");
     unsetenv("HAX_TRACE");
     unsetenv("HAX_TRANSCRIPT");
+    unsetenv("HAX_EVENT_LOG");
 }
 
 static void test_bash_shell_prefers_bash(void)

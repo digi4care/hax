@@ -236,8 +236,10 @@ def test_store_pool_lifecycle_and_transactions() -> None:
             },
         }
         pool_store.write_hax_config(home, cfg)
+        event_path = workdir / "store-pool-events.jsonl"
         env = {
             "HAX_MOCK_SCRIPT": "",
+            "HAX_EVENT_LOG": str(event_path),
             "XDG_STATE_HOME": str(home / "state"),
             "XDG_CONFIG_HOME": str(home / ".config"),
             "HAX_PROVIDER": "test-vendor",
@@ -282,6 +284,19 @@ def test_store_pool_lifecycle_and_transactions() -> None:
             )
             _check(
                 "test-vendor pinned to account bob@example.com" in lines, "exact pin note", lines
+            )
+            event_records = [
+                json.loads(line) for line in event_path.read_text(encoding="utf-8").splitlines()
+            ]
+            _check(
+                any(
+                    record["event"] == "pool.pin"
+                    and record["data"]["pool_kind"] == "store"
+                    and record["data"]["op"] == "pin"
+                    and record["data"]["result"] == "ok"
+                    for record in event_records
+                ),
+                "cred_store account pin emits a successful store-pool event",
             )
             _, scr = _run(term, "/accounts list", "carol@example.com")
             bline = _row_line(scr, "bob@example.com")

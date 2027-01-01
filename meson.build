@@ -93,6 +93,7 @@ sources = files(
     'src/cred_store.c',
     'src/diag.c',
     'src/effort.c',
+    'src/event_log.c',
     'src/file_mention.c',
     'src/history.c',
     'src/item.c',

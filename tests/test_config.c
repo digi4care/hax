@@ -90,6 +90,33 @@ static void test_typed_getters(void)
     EXPECT(config_bool("show_reasoning") == 0);
 }
 
+static void test_event_log_setting_precedence(void)
+{
+    clear_env();
+    config_set_override("event_log", NULL);
+    config_load(NULL);
+    const struct config_setting *setting = config_setting_find("event_log");
+    EXPECT(setting != NULL);
+    if (setting) {
+        EXPECT_STR_EQ(setting->env_var, "HAX_EVENT_LOG");
+        EXPECT(setting->keep_empty);
+    }
+    EXPECT(config_default("event_log") == NULL);
+    EXPECT(config_str("event_log") == NULL);
+
+    EXPECT(config_load("{\"event_log\": \"/config/events.jsonl\"}") == 0);
+    EXPECT_STR_EQ(config_str("event_log"), "/config/events.jsonl");
+    setenv("HAX_EVENT_LOG", "/env/events.jsonl", 1);
+    EXPECT_STR_EQ(config_str("event_log"), "/env/events.jsonl");
+    setenv("HAX_EVENT_LOG", "", 1);
+    const char *empty = config_str("event_log");
+    EXPECT(empty != NULL && empty[0] == '\0');
+    config_set_override("event_log", "/override/events.jsonl");
+    EXPECT_STR_EQ(config_str("event_log"), "/override/events.jsonl");
+    config_set_override("event_log", NULL);
+    clear_env();
+}
+
 static void test_registry_default(void)
 {
     clear_env();
@@ -2598,6 +2625,7 @@ int main(void)
     test_scalar_normalization();
     test_typed_getters();
     test_registry_default();
+    test_event_log_setting_precedence();
     test_accounts_strategy_setting();
     test_null_key_config_value_valid();
     test_accounts_strategy_validation();

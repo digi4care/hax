@@ -8,6 +8,7 @@
 
 #include "cred_store.h"
 #include "diag.h"
+#include "event_log.h"
 #include "provider.h"
 #include "xalloc.h"
 #include "providers/account_pool.h"
@@ -471,11 +472,32 @@ static int codex_auth_failover(void *auth, const struct http_quota_evidence *evi
 
     /* Report pool exhaustion only for this response's exhausted failover pass. */
     session->sel.pool_exhausted = 0;
-    if (codex_classify_quota(evidence) != CODEX_QUOTA_CREDENTIAL_ELIGIBLE)
+    int guard_slot = session->sel.current < session->pool.count ? (int)session->sel.current : -1;
+    if (codex_classify_quota(evidence) != CODEX_QUOTA_CREDENTIAL_ELIGIBLE) {
+        event_log_pool_failover(EL_POOL_CODEX, EL_FO_NOT_MARKER, guard_slot, guard_slot,
+                                (int)session->pool.count, session->sel.pool_exhausted);
         return 0;
-    if (session->sel.pin_explicit || !session->route_quota_failover ||
-        session->auth.source != CODEX_AUTH_SOURCE_HAX || session->pool.count == 0)
+    }
+    if (session->sel.pin_explicit) {
+        event_log_pool_failover(EL_POOL_CODEX, EL_FO_HARD_PIN, guard_slot, guard_slot,
+                                (int)session->pool.count, session->sel.pool_exhausted);
         return 0;
+    }
+    if (!session->route_quota_failover) {
+        event_log_pool_failover(EL_POOL_CODEX, EL_FO_QUOTA_DISABLED, guard_slot, guard_slot,
+                                (int)session->pool.count, session->sel.pool_exhausted);
+        return 0;
+    }
+    if (session->auth.source != CODEX_AUTH_SOURCE_HAX) {
+        event_log_pool_failover(EL_POOL_CODEX, EL_FO_EXTERNAL_AUTH, guard_slot, guard_slot,
+                                (int)session->pool.count, session->sel.pool_exhausted);
+        return 0;
+    }
+    if (session->pool.count == 0) {
+        event_log_pool_failover(EL_POOL_CODEX, EL_FO_EMPTY_POOL, guard_slot, guard_slot,
+                                (int)session->pool.count, session->sel.pool_exhausted);
+        return 0;
+    }
 
     if (session->sel.current == SIZE_MAX || session->sel.current >= session->pool.count)
         sync_current_account(session);
@@ -484,12 +506,20 @@ static int codex_auth_failover(void *auth, const struct http_quota_evidence *evi
         from = session->pool.active < session->pool.count ? session->pool.active : 0;
     session->sel.current = from;
 
+    int from_slot = session->sel.current < session->pool.count ? (int)session->sel.current : -1;
     struct pool_hooks hooks = session_pool_hooks(session);
     size_t next = pool_quota_failover_step(&session->sel, &hooks, from);
-    if (next == SIZE_MAX)
+    if (next == SIZE_MAX) {
+        event_log_pool_failover(EL_POOL_CODEX, EL_FO_EXHAUSTED, from_slot, -1,
+                                (int)session->pool.count, session->sel.pool_exhausted);
         return 0;
+    }
 
     adopt_pool_account(session, next);
+    event_log_pool_failover(EL_POOL_CODEX, EL_FO_SWITCHED, from_slot,
+                            session->sel.current < session->pool.count ? (int)session->sel.current
+                                                                       : -1,
+                            (int)session->pool.count, session->sel.pool_exhausted);
     return 1;
 }
 
@@ -593,6 +623,21 @@ static enum provider_preferred_result fallback_missing_account(struct codex_auth
     return PROVIDER_PREFERRED_MISSING;
 }
 
+static enum provider_preferred_result codex_pref_log(struct codex_auth_session *session,
+                                                     const char *key,
+                                                     enum provider_preferred_result rc)
+{
+    enum event_log_pin_result result = rc == PROVIDER_PREFERRED_OK
+                                           ? (key == NULL || !*key ? EL_PIN_CLEARED : EL_PIN_OK)
+                                       : rc == PROVIDER_PREFERRED_MISSING     ? EL_PIN_MISSING
+                                       : rc == PROVIDER_PREFERRED_UNAVAILABLE ? EL_PIN_UNAVAILABLE
+                                                                              : EL_PIN_REJECTED;
+    event_log_pool_pin(EL_POOL_CODEX, EL_PIN_OP_PREFERRED, result,
+                       session->sel.current < session->pool.count ? (int)session->sel.current : -1,
+                       (int)session->pool.count, session->sel.pin_explicit != 0);
+    return rc;
+}
+
 static enum provider_preferred_result codex_auth_set_preferred(void *auth, const char *key)
 {
     struct codex_auth_session *session = auth;
@@ -604,7 +649,7 @@ static enum provider_preferred_result codex_auth_set_preferred(void *auth, const
     sync_current_account(session);
 
     if (!key || !*key)
-        return PROVIDER_PREFERRED_OK;
+        return codex_pref_log(session, key, PROVIDER_PREFERRED_OK);
 
     char *email = NULL;
     char *account_id = NULL;
@@ -622,9 +667,9 @@ static enum provider_preferred_result codex_auth_set_preferred(void *auth, const
         if (idx != SIZE_MAX && usable) {
             enum provider_preferred_result rc = adopt_preferred_account(session, idx);
             if (rc != PROVIDER_PREFERRED_MISSING)
-                return rc;
+                return codex_pref_log(session, key, rc);
         }
-        return fallback_missing_account(session);
+        return codex_pref_log(session, key, fallback_missing_account(session));
     }
 
     if (parsed == 1 && account_id) {
@@ -644,8 +689,8 @@ static enum provider_preferred_result codex_auth_set_preferred(void *auth, const
             free(account_id);
             enum provider_preferred_result rc = adopt_preferred_account(session, idx);
             if (rc != PROVIDER_PREFERRED_MISSING)
-                return rc;
-            return fallback_missing_account(session);
+                return codex_pref_log(session, key, rc);
+            return codex_pref_log(session, key, fallback_missing_account(session));
         }
         if (nmatches > 1) {
             size_t chosen = first_match;
@@ -661,7 +706,9 @@ static enum provider_preferred_result codex_auth_set_preferred(void *auth, const
             if (rc != PROVIDER_PREFERRED_OK) {
                 free(email);
                 free(account_id);
-                return rc == PROVIDER_PREFERRED_MISSING ? fallback_missing_account(session) : rc;
+                return codex_pref_log(
+                    session, key,
+                    rc == PROVIDER_PREFERRED_MISSING ? fallback_missing_account(session) : rc);
             }
             char *bare = xstrdup(account_id);
             size_t notice_idx = session->sel.current;
@@ -669,7 +716,7 @@ static enum provider_preferred_result codex_auth_set_preferred(void *auth, const
             free(account_id);
             queue_mismatch_notice(session, notice_idx, bare, 1);
             free(bare);
-            return PROVIDER_PREFERRED_OK;
+            return codex_pref_log(session, key, PROVIDER_PREFERRED_OK);
         }
         free(email);
         free(account_id);
@@ -677,23 +724,49 @@ static enum provider_preferred_result codex_auth_set_preferred(void *auth, const
         free(email);
         free(account_id);
     }
-    return fallback_missing_account(session);
+    return codex_pref_log(session, key, fallback_missing_account(session));
 }
 
 static void codex_auth_begin_user_turn(void *auth)
 {
     struct codex_auth_session *session = auth;
     session->auth_refreshed_stream = 0;
-    if (session->sel.pin_explicit || session->auth.source != CODEX_AUTH_SOURCE_HAX ||
-        session->pool.count == 0)
+    int guard_slot = session->sel.current < session->pool.count ? (int)session->sel.current : -1;
+    int strategy_rr =
+        codex_rotation_strategy_for(session->config_prefix) == CODEX_ROTATION_ROUND_ROBIN;
+    if (session->sel.pin_explicit) {
+        event_log_pool_rotate(EL_POOL_CODEX, strategy_rr, EL_ROT_HARD_PIN, guard_slot, guard_slot,
+                              (int)session->pool.count, session->sel.pin_explicit != 0);
         return;
-    if (codex_rotation_strategy_for(session->config_prefix) != CODEX_ROTATION_ROUND_ROBIN)
+    }
+    if (session->auth.source != CODEX_AUTH_SOURCE_HAX) {
+        event_log_pool_rotate(EL_POOL_CODEX, strategy_rr, EL_ROT_EXTERNAL_AUTH, guard_slot,
+                              guard_slot, (int)session->pool.count, session->sel.pin_explicit != 0);
         return;
+    }
+    if (session->pool.count == 0) {
+        event_log_pool_rotate(EL_POOL_CODEX, strategy_rr, EL_ROT_EMPTY_POOL, guard_slot, guard_slot,
+                              (int)session->pool.count, session->sel.pin_explicit != 0);
+        return;
+    }
+    if (codex_rotation_strategy_for(session->config_prefix) != CODEX_ROTATION_ROUND_ROBIN) {
+        event_log_pool_rotate(EL_POOL_CODEX, strategy_rr, EL_ROT_NOT_ROUND_ROBIN, guard_slot,
+                              guard_slot, (int)session->pool.count, session->sel.pin_explicit != 0);
+        return;
+    }
 
+    int from_slot = session->sel.current < session->pool.count ? (int)session->sel.current : -1;
+    int had_hold = session->sel.rr_hold_once != 0;
     struct pool_hooks hooks = session_pool_hooks(session);
     size_t next = pool_rr_turn_step(&session->sel, &hooks);
     if (next != SIZE_MAX)
         adopt_pool_account(session, next);
+    int to_slot = session->sel.current < session->pool.count ? (int)session->sel.current : -1;
+    enum event_log_rotate_pair pair = had_hold && to_slot == from_slot ? EL_ROT_HOLD_ONCE
+                                      : to_slot != from_slot           ? EL_ROT_ADVANCED
+                                                                       : EL_ROT_NO_USABLE_NEXT;
+    event_log_pool_rotate(EL_POOL_CODEX, 1, pair, from_slot, to_slot, (int)session->pool.count,
+                          session->sel.pin_explicit != 0);
 }
 
 static char *relogin_rejected_message(const struct codex_auth_session *session);
@@ -813,6 +886,8 @@ static int codex_auth_prepare(void *auth, int allow_refresh, http_tick_cb tick, 
                 if (session->sel.current == SIZE_MAX || session->sel.current >= session->pool.count)
                     sync_current_account(session);
                 size_t from = session->sel.current;
+                int auth_from_slot =
+                    session->sel.current < session->pool.count ? (int)session->sel.current : -1;
                 if (from < session->pool.count)
                     session->pool.accounts[from].needs_relogin = 1;
                 /* Never serve a definitively rejected credential: switch an unpinned session
@@ -838,9 +913,18 @@ static int codex_auth_prepare(void *auth, int allow_refresh, http_tick_cb tick, 
                         set_pool_binding(session, next);
                         pool_state_push_notice(&session->sel, notice);
                         session->relogin_rejected = 0;
+                        event_log_pool_auth_recover(
+                            1, EL_AUTH_SWITCHED, auth_from_slot,
+                            session->sel.current < session->pool.count ? (int)session->sel.current
+                                                                       : -1,
+                            (int)session->pool.count, session->sel.pin_explicit != 0);
                         return 0;
                     }
                 }
+                event_log_pool_auth_recover(
+                    1, EL_AUTH_RELOGIN, auth_from_slot,
+                    session->sel.current < session->pool.count ? (int)session->sel.current : -1,
+                    (int)session->pool.count, session->sel.pin_explicit != 0);
                 /* Keep the request path alive so /usage and chat send the current token and
                  * report the account-specific rejection from their own 401 recovery. */
                 session->relogin_rejected = 1;
@@ -887,8 +971,15 @@ static char **codex_auth_headers(const void *auth, const char *session_id, int s
 static int codex_auth_recover(void *auth, int *retried, http_tick_cb tick, void *tick_user)
 {
     struct codex_auth_session *session = auth;
-    if (*retried || session->auth.source != CODEX_AUTH_SOURCE_HAX)
+    int from_slot = session->sel.current < session->pool.count ? (int)session->sel.current : -1;
+    int pool_size = (int)session->pool.count;
+    if (*retried || session->auth.source != CODEX_AUTH_SOURCE_HAX) {
+        event_log_pool_auth_recover(
+            0, *retried != 0 ? EL_AUTH_ALREADY_RETRIED : EL_AUTH_EXTERNAL_SOURCE, from_slot,
+            session->sel.current < session->pool.count ? (int)session->sel.current : -1, pool_size,
+            session->sel.pin_explicit != 0);
         return 0;
+    }
     *retried = 1;
     session->refresh_transient = 0;
     session->auth_refreshed_stream = 0;
@@ -899,10 +990,18 @@ static int codex_auth_recover(void *auth, int *retried, http_tick_cb tick, void 
         sync_pool_cred(session);
         session->relogin_rejected = 0;
         session->auth_refreshed_stream = 1;
+        event_log_pool_auth_recover(
+            0, EL_AUTH_REFRESHED, from_slot,
+            session->sel.current < session->pool.count ? (int)session->sel.current : -1, pool_size,
+            session->sel.pin_explicit != 0);
         return 1;
     case CODEX_REFRESH_TRANSIENT:
         /* Credentials stay; the next attempt refreshes again. */
         session->refresh_transient = 1;
+        event_log_pool_auth_recover(
+            0, EL_AUTH_TRANSIENT, from_slot,
+            session->sel.current < session->pool.count ? (int)session->sel.current : -1, pool_size,
+            session->sel.pin_explicit != 0);
         return 0;
     case CODEX_REFRESH_REJECTED: {
         /* The grant itself is dead, but the account stays in the store (marked needs_relogin).
@@ -937,10 +1036,18 @@ static int codex_auth_recover(void *auth, int *retried, http_tick_cb tick, void 
                 adopt_pool_account(session, next);
                 set_pool_binding(session, next);
                 pool_state_push_notice(&session->sel, notice);
+                event_log_pool_auth_recover(
+                    0, EL_AUTH_SWITCHED, from_slot,
+                    session->sel.current < session->pool.count ? (int)session->sel.current : -1,
+                    pool_size, session->sel.pin_explicit != 0);
                 return 1;
             }
         }
 
+        event_log_pool_auth_recover(
+            0, EL_AUTH_RELOGIN, from_slot,
+            session->sel.current < session->pool.count ? (int)session->sel.current : -1, pool_size,
+            session->sel.pin_explicit != 0);
         session->relogin_rejected = 1;
         return 0;
     }
@@ -960,12 +1067,20 @@ static int codex_auth_recover(void *auth, int *retried, http_tick_cb tick, void 
         codex_auth_release(&session->auth);
         session->auth = fallback;
         sync_current_account(session);
+        event_log_pool_auth_recover(
+            0, EL_AUTH_DEAD_RELOADED, from_slot,
+            session->sel.current < session->pool.count ? (int)session->sel.current : -1, pool_size,
+            session->sel.pin_explicit != 0);
         return 1;
     }
     codex_auth_release(&fallback);
     if (session->sel.current != SIZE_MAX && session->sel.current < session->pool.count)
         session->pool.accounts[session->sel.current].disabled = 1;
     codex_auth_release(&session->auth);
+    event_log_pool_auth_recover(
+        0, EL_AUTH_RELOGIN, from_slot,
+        session->sel.current < session->pool.count ? (int)session->sel.current : -1, pool_size,
+        session->sel.pin_explicit != 0);
     return 0;
 }
 
@@ -1028,7 +1143,14 @@ static const char *codex_auth_op_account_id(const void *auth)
 static int codex_auth_op_pin_account(void *auth, const char *account_id)
 {
     struct codex_auth_session *session = auth;
-    return codex_auth_session_pin(session, account_id);
+    int rc = codex_auth_session_pin(session, account_id);
+    enum event_log_pin_op op = (!account_id || !*account_id) ? EL_PIN_OP_UNPIN : EL_PIN_OP_PIN;
+    enum event_log_pin_result result =
+        op == EL_PIN_OP_UNPIN ? EL_PIN_OK : (rc == 0 ? EL_PIN_OK : EL_PIN_REJECTED);
+    event_log_pool_pin(EL_POOL_CODEX, op, result,
+                       session->sel.current < session->pool.count ? (int)session->sel.current : -1,
+                       (int)session->pool.count, session->sel.pin_explicit != 0);
+    return rc;
 }
 
 static char *codex_auth_op_take_notice(void *auth)

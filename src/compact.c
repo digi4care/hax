@@ -10,6 +10,7 @@
 #include "agent_usage.h"
 #include "compact_text.h"
 #include "config.h"
+#include "event_log.h"
 #include "item.h"
 #include "model_meta.h"
 #include "provider.h"
@@ -424,19 +425,30 @@ static int hooks_tick(void *user)
     return hooks->poll && hooks->poll(hooks->user) != AGENT_SIGNAL_NONE;
 }
 
+static void compact_log_end(const struct compact_params *params,
+                            const struct compact_result *result)
+{
+    event_log_compact_end(params->reason, result->outcome, result->attempts,
+                          result->auto_suspended);
+}
+
 void compact_run(const struct compact_params *params, struct compact_result *result)
 {
     memset(result, 0, sizeof(*result));
+    event_log_compact_start(params->reason);
     if (!params->provider) {
         result->outcome = COMPACT_NO_PROVIDER;
+        compact_log_end(params, result);
         return;
     }
     if (!params->session->model || !*params->session->model) {
         result->outcome = COMPACT_NO_MODEL;
+        compact_log_end(params, result);
         return;
     }
     if (params->session->n_items == 0) {
         result->outcome = COMPACT_EMPTY;
+        compact_log_end(params, result);
         return;
     }
 
@@ -446,11 +458,13 @@ void compact_run(const struct compact_params *params, struct compact_result *res
     struct route_view route = compact_route(params);
     if (!route.provider || !route.model) {
         result->outcome = COMPACT_NO_MODEL;
+        compact_log_end(params, result);
         return;
     }
     model_meta_wait_ms(route.provider, MODEL_META_WAIT_MS, hooks_tick, &hooks);
     if (hooks_tick(&hooks)) {
         result->outcome = COMPACT_CANCELLED;
+        compact_log_end(params, result);
         return;
     }
 
@@ -488,6 +502,7 @@ void compact_run(const struct compact_params *params, struct compact_result *res
         agent_stream_destroy(&stream);
         flush_compaction_logs(params);
         free(summary);
+        compact_log_end(params, result);
         return;
     }
 
@@ -501,6 +516,7 @@ void compact_run(const struct compact_params *params, struct compact_result *res
     flush_compaction_logs(params);
     params->session->compact_failures = 0;
     result->outcome = COMPACT_COMPLETE;
+    compact_log_end(params, result);
 }
 
 void compact_result_destroy(struct compact_result *result)

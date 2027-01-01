@@ -125,6 +125,8 @@ static const struct config_setting REGISTRY[] = {
      .default_value = "30",
      .description = "Delete sessions after this many inactive days; 0 disables pruning",
      .kind = CONFIG_KIND_INT, .max = 36500},
+    {.key = "event_log", .env_var = "HAX_EVENT_LOG", .keep_empty = 1,
+     .description = "Path to append privacy-safe workflow JSONL events to; empty disables"},
     {.key = "transcript", .env_var = "HAX_TRANSCRIPT", .keep_empty = 1,
      .description = "Path to mirror the Ctrl-T transcript view; empty disables"},
     {.key = "trace", .env_var = "HAX_TRACE", .keep_empty = 1,

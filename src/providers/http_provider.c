@@ -16,6 +16,7 @@
 #include "cred_store.h"
 #include "diag.h"
 #include "effort.h"
+#include "event_log.h"
 #include "item.h"
 #include "model_meta.h"
 #include "provider.h"
@@ -655,19 +656,37 @@ static int key_pool_failover(void *auth, const struct http_quota_evidence *evide
     (void)tick;
     (void)tick_user;
     struct key_pool *pool = auth;
-    if (!pool->quota.enabled || pool->pin_env)
+    int from_slot = pool->current < pool->count ? (int)pool->current : -1;
+    int pool_size = (int)pool->count;
+    if (pool->pin_env) {
+        event_log_pool_failover(EL_POOL_ENV, EL_FO_HARD_PIN, from_slot, from_slot, pool_size,
+                                pool->st.pool_exhausted);
         return 0;
-    if (!quota_policy_match(&pool->quota, evidence))
+    }
+    if (!pool->quota.enabled) {
+        event_log_pool_failover(EL_POOL_ENV, EL_FO_QUOTA_DISABLED, from_slot, from_slot, pool_size,
+                                pool->st.pool_exhausted);
         return 0;
+    }
+    if (!quota_policy_match(&pool->quota, evidence)) {
+        event_log_pool_failover(EL_POOL_ENV, EL_FO_NOT_MARKER, from_slot, from_slot, pool_size,
+                                pool->st.pool_exhausted);
+        return 0;
+    }
 
     struct pool_hooks hooks = KEY_POOL_POOL_HOOKS;
     hooks.ctx = pool;
     size_t from = pool->current < pool->count ? pool->current : 0;
     size_t next = pool_quota_failover_step(&pool->st, &hooks, from);
-    if (next == SIZE_MAX)
+    if (next == SIZE_MAX) {
+        event_log_pool_failover(EL_POOL_ENV, EL_FO_EXHAUSTED, from_slot, -1, pool_size,
+                                pool->st.pool_exhausted);
         return 0;
+    }
     pool->current = next;
     pool->rr_cursor = pool->count ? (next + 1) % pool->count : 0;
+    event_log_pool_failover(EL_POOL_ENV, EL_FO_SWITCHED, from_slot, (int)next, pool_size,
+                            pool->st.pool_exhausted);
     return 1;
 }
 
@@ -719,14 +738,22 @@ static int key_pool_pin_account(void *auth, const char *account_id)
                 (pool->count && pool->current != SIZE_MAX) ? (pool->current + 1) % pool->count : 0;
             pool->rr_started = 0;
         }
+        event_log_pool_pin(EL_POOL_ENV, EL_PIN_OP_UNPIN, EL_PIN_OK,
+                           pool->current < pool->count ? (int)pool->current : -1, (int)pool->count,
+                           pool->pin_env != NULL);
         return 0;
     }
     size_t idx = key_pool_index_of(pool, account_id);
-    if (idx == SIZE_MAX)
+    if (idx == SIZE_MAX) {
+        event_log_pool_pin(EL_POOL_ENV, EL_PIN_OP_PIN, EL_PIN_REJECTED,
+                           pool->current < pool->count ? (int)pool->current : -1, (int)pool->count,
+                           pool->pin_env != NULL);
         return -1;
+    }
     free(pool->pin_env);
     pool->pin_env = xstrdup(account_id);
     pool->current = idx;
+    event_log_pool_pin(EL_POOL_ENV, EL_PIN_OP_PIN, EL_PIN_OK, (int)idx, (int)pool->count, 1);
     return 0;
 }
 
@@ -738,37 +765,72 @@ static int key_pool_is_hard_pinned(const void *auth)
 static enum provider_preferred_result key_pool_set_preferred(void *auth, const char *account_id)
 {
     struct key_pool *pool = auth;
+    enum provider_preferred_result rc;
     pool->st.pool_exhausted = 0;
     if (!account_id) {
         free(pool->preferred_env);
         pool->preferred_env = NULL;
-        return PROVIDER_PREFERRED_OK;
+        rc = PROVIDER_PREFERRED_OK;
+    } else {
+        size_t idx = key_pool_index_of(pool, account_id);
+        if (idx == SIZE_MAX) {
+            rc = PROVIDER_PREFERRED_MISSING;
+        } else {
+            free(pool->preferred_env);
+            pool->preferred_env = xstrdup(account_id);
+            if (!pool->pin_env && key_pool_env_value(pool, idx)) {
+                pool->current = idx;
+                pool->rr_cursor = pool->count ? (idx + 1) % pool->count : 0;
+                pool->rr_started = 0;
+            }
+            rc = PROVIDER_PREFERRED_OK;
+        }
     }
-    size_t idx = key_pool_index_of(pool, account_id);
-    if (idx == SIZE_MAX)
-        return PROVIDER_PREFERRED_MISSING;
-    free(pool->preferred_env);
-    pool->preferred_env = xstrdup(account_id);
-    if (!pool->pin_env && key_pool_env_value(pool, idx)) {
-        pool->current = idx;
-        pool->rr_cursor = pool->count ? (idx + 1) % pool->count : 0;
-        pool->rr_started = 0;
-    }
-    return PROVIDER_PREFERRED_OK;
+    enum event_log_pin_result result =
+        rc == PROVIDER_PREFERRED_OK
+            ? (account_id == NULL || account_id[0] == '\0' ? EL_PIN_CLEARED : EL_PIN_OK)
+        : rc == PROVIDER_PREFERRED_MISSING     ? EL_PIN_MISSING
+        : rc == PROVIDER_PREFERRED_UNAVAILABLE ? EL_PIN_UNAVAILABLE
+                                               : EL_PIN_REJECTED;
+    event_log_pool_pin(EL_POOL_ENV, EL_PIN_OP_PREFERRED, result,
+                       pool->current < pool->count ? (int)pool->current : -1, (int)pool->count,
+                       pool->pin_env != NULL);
+    return rc;
 }
 
 static void key_pool_begin_user_turn(void *auth)
 {
     struct key_pool *pool = auth;
+    int from_slot = pool->current < pool->count ? (int)pool->current : -1;
     pool->st.pool_exhausted = 0;
-    if (pool->strategy != CODEX_ROTATION_ROUND_ROBIN || pool->pin_env || pool->count == 0)
+    if (pool->pin_env) {
+        event_log_pool_rotate(EL_POOL_ENV, pool->strategy == CODEX_ROTATION_ROUND_ROBIN,
+                              EL_ROT_HARD_PIN, from_slot, from_slot, (int)pool->count,
+                              pool->pin_env != NULL);
         return;
+    }
+    if (pool->count == 0) {
+        event_log_pool_rotate(EL_POOL_ENV, pool->strategy == CODEX_ROTATION_ROUND_ROBIN,
+                              EL_ROT_EMPTY_POOL, from_slot, from_slot, (int)pool->count,
+                              pool->pin_env != NULL);
+        return;
+    }
+    if (pool->strategy != CODEX_ROTATION_ROUND_ROBIN) {
+        event_log_pool_rotate(EL_POOL_ENV, pool->strategy == CODEX_ROTATION_ROUND_ROBIN,
+                              EL_ROT_NOT_ROUND_ROBIN, from_slot, from_slot, (int)pool->count,
+                              pool->pin_env != NULL);
+        return;
+    }
     if (!pool->rr_started) {
         pool->rr_started = 1;
         if (pool->current == SIZE_MAX || !key_pool_env_value(pool, pool->current))
             pool->current = key_pool_initial_index(pool);
         if (pool->current != SIZE_MAX)
             pool->rr_cursor = (pool->current + 1) % pool->count;
+        int to_slot = pool->current < pool->count ? (int)pool->current : -1;
+        event_log_pool_rotate(EL_POOL_ENV, pool->strategy == CODEX_ROTATION_ROUND_ROBIN,
+                              to_slot != from_slot ? EL_ROT_INITIAL_ROTATED : EL_ROT_INITIAL_HELD,
+                              from_slot, to_slot, (int)pool->count, 0);
         return;
     }
     for (size_t step = 0; step < pool->count; step++) {
@@ -776,9 +838,13 @@ static void key_pool_begin_user_turn(void *auth)
         if (!pool->exhausted[idx] && key_pool_env_value(pool, idx)) {
             pool->current = idx;
             pool->rr_cursor = (idx + 1) % pool->count;
-            return;
+            break;
         }
     }
+    int to_slot = pool->current < pool->count ? (int)pool->current : -1;
+    event_log_pool_rotate(EL_POOL_ENV, pool->strategy == CODEX_ROTATION_ROUND_ROBIN,
+                          to_slot != from_slot ? EL_ROT_ADVANCED : EL_ROT_NO_USABLE_NEXT, from_slot,
+                          to_slot, (int)pool->count, 0);
 }
 
 static void key_pool_destroy(void *auth)
@@ -1267,20 +1333,38 @@ static int store_pool_failover(void *auth, const struct http_quota_evidence *evi
     (void)tick;
     (void)tick_user;
     struct store_pool *pool = auth;
-    if (pool->st.pin_explicit || !pool->quota.enabled)
+    int from_slot = pool->current < pool->count ? (int)pool->current : -1;
+    int pool_size = (int)pool->count;
+    if (pool->st.pin_explicit) {
+        event_log_pool_failover(EL_POOL_STORE, EL_FO_HARD_PIN, from_slot, from_slot, pool_size,
+                                pool->st.pool_exhausted);
         return 0;
-    if (!quota_policy_match(&pool->quota, evidence))
+    }
+    if (!pool->quota.enabled) {
+        event_log_pool_failover(EL_POOL_STORE, EL_FO_QUOTA_DISABLED, from_slot, from_slot,
+                                pool_size, pool->st.pool_exhausted);
         return 0;
+    }
+    if (!quota_policy_match(&pool->quota, evidence)) {
+        event_log_pool_failover(EL_POOL_STORE, EL_FO_NOT_MARKER, from_slot, from_slot, pool_size,
+                                pool->st.pool_exhausted);
+        return 0;
+    }
 
     struct pool_hooks hooks = STORE_POOL_HOOKS;
     hooks.ctx = pool;
     pool->st.current = pool->current;
     size_t from = pool->current < pool->count ? pool->current : 0;
     size_t next = pool_quota_failover_step(&pool->st, &hooks, from);
-    if (next == SIZE_MAX)
+    if (next == SIZE_MAX) {
+        event_log_pool_failover(EL_POOL_STORE, EL_FO_EXHAUSTED, from_slot, -1, pool_size,
+                                pool->st.pool_exhausted);
         return 0;
+    }
     pool->current = next;
     pool->st.current = next;
+    event_log_pool_failover(EL_POOL_STORE, EL_FO_SWITCHED, from_slot, (int)next, pool_size,
+                            pool->st.pool_exhausted);
     return 1;
 }
 
@@ -1299,14 +1383,24 @@ static int store_pool_pin_account(void *auth, const char *account_id)
         struct pool_hooks hooks = STORE_POOL_HOOKS;
         hooks.ctx = pool;
         pool_state_unpin(&pool->st, &hooks, NULL, 1);
+        event_log_pool_pin(EL_POOL_STORE, EL_PIN_OP_UNPIN, EL_PIN_OK,
+                           pool->current < pool->count ? (int)pool->current : -1, (int)pool->count,
+                           pool->st.pin_explicit != 0);
         return 0;
     }
     size_t idx = store_target_resolve_enabled(pool, account_id);
-    if (idx == SIZE_MAX)
+    if (idx == SIZE_MAX) {
+        event_log_pool_pin(EL_POOL_STORE, EL_PIN_OP_PIN, EL_PIN_REJECTED,
+                           pool->current < pool->count ? (int)pool->current : -1, (int)pool->count,
+                           pool->st.pin_explicit != 0);
         return -1;
+    }
     pool_state_bind(&pool->st, pool->rows[idx].key, idx, 1);
     pool->current = idx;
     pool->st.rr_hold_once = 1;
+    event_log_pool_pin(EL_POOL_STORE, EL_PIN_OP_PIN, EL_PIN_OK,
+                       pool->current < pool->count ? (int)pool->current : -1, (int)pool->count,
+                       pool->st.pin_explicit != 0);
     return 0;
 }
 
@@ -1318,25 +1412,58 @@ static int store_pool_is_hard_pinned(const void *auth)
 static enum provider_preferred_result store_pool_set_preferred(void *auth, const char *account_id)
 {
     struct store_pool *pool = auth;
+    enum provider_preferred_result rc;
     pool->st.pool_exhausted = 0;
     pool->st.pin_explicit = 0;
-    if (!account_id || !*account_id)
-        return PROVIDER_PREFERRED_OK;
-    size_t idx = store_target_resolve_enabled(pool, account_id);
-    if (idx == SIZE_MAX || !store_row_token(&pool->rows[idx]))
-        return PROVIDER_PREFERRED_MISSING;
-    pool_state_bind(&pool->st, pool->rows[idx].key, idx, 0);
-    pool->current = idx;
-    pool->st.rr_hold_once = 1;
-    return PROVIDER_PREFERRED_OK;
+    if (!account_id || !*account_id) {
+        rc = PROVIDER_PREFERRED_OK;
+    } else {
+        size_t idx = store_target_resolve_enabled(pool, account_id);
+        if (idx == SIZE_MAX || !store_row_token(&pool->rows[idx])) {
+            rc = PROVIDER_PREFERRED_MISSING;
+        } else {
+            pool_state_bind(&pool->st, pool->rows[idx].key, idx, 0);
+            pool->current = idx;
+            pool->st.rr_hold_once = 1;
+            rc = PROVIDER_PREFERRED_OK;
+        }
+    }
+    enum event_log_pin_result result =
+        rc == PROVIDER_PREFERRED_OK
+            ? (account_id == NULL || account_id[0] == '\0' ? EL_PIN_CLEARED : EL_PIN_OK)
+        : rc == PROVIDER_PREFERRED_MISSING     ? EL_PIN_MISSING
+        : rc == PROVIDER_PREFERRED_UNAVAILABLE ? EL_PIN_UNAVAILABLE
+                                               : EL_PIN_REJECTED;
+    event_log_pool_pin(EL_POOL_STORE, EL_PIN_OP_PREFERRED, result,
+                       pool->current < pool->count ? (int)pool->current : -1, (int)pool->count,
+                       pool->st.pin_explicit != 0);
+    return rc;
 }
 
 static void store_pool_begin_user_turn(void *auth)
 {
     struct store_pool *pool = auth;
+    int from_slot = pool->current < pool->count ? (int)pool->current : -1;
     pool->st.pool_exhausted = 0;
-    if (pool->strategy != CODEX_ROTATION_ROUND_ROBIN || pool->st.pin_explicit || pool->count == 0)
+    if (pool->st.pin_explicit) {
+        event_log_pool_rotate(EL_POOL_STORE, pool->strategy == CODEX_ROTATION_ROUND_ROBIN,
+                              EL_ROT_HARD_PIN, from_slot, from_slot, (int)pool->count,
+                              pool->st.pin_explicit != 0);
         return;
+    }
+    if (pool->count == 0) {
+        event_log_pool_rotate(EL_POOL_STORE, pool->strategy == CODEX_ROTATION_ROUND_ROBIN,
+                              EL_ROT_EMPTY_POOL, from_slot, from_slot, (int)pool->count,
+                              pool->st.pin_explicit != 0);
+        return;
+    }
+    if (pool->strategy != CODEX_ROTATION_ROUND_ROBIN) {
+        event_log_pool_rotate(EL_POOL_STORE, pool->strategy == CODEX_ROTATION_ROUND_ROBIN,
+                              EL_ROT_NOT_ROUND_ROBIN, from_slot, from_slot, (int)pool->count,
+                              pool->st.pin_explicit != 0);
+        return;
+    }
+    int had_hold = pool->st.rr_hold_once != 0;
     struct pool_hooks hooks = STORE_POOL_HOOKS;
     hooks.ctx = pool;
     pool->st.current = pool->current;
@@ -1345,6 +1472,12 @@ static void store_pool_begin_user_turn(void *auth)
         pool->current = next;
         pool->st.current = next;
     }
+    int to_slot = pool->current < pool->count ? (int)pool->current : -1;
+    enum event_log_rotate_pair pair = had_hold && to_slot == from_slot ? EL_ROT_HOLD_ONCE
+                                      : to_slot != from_slot           ? EL_ROT_ADVANCED
+                                                                       : EL_ROT_NO_USABLE_NEXT;
+    event_log_pool_rotate(EL_POOL_STORE, pool->strategy == CODEX_ROTATION_ROUND_ROBIN, pair,
+                          from_slot, to_slot, (int)pool->count, pool->st.pin_explicit != 0);
 }
 
 static size_t store_pool_pool_size(const void *auth)
