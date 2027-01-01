@@ -118,6 +118,7 @@ def test_unpinned_preflight_recovers_to_primary_when_credential_usable() -> None
     with TemporaryDirectory() as td:
         tmp = Path(td)
         marker = tmp / "pool_key_available.marker"
+        event_log = tmp / "events.jsonl"
         secret = "dynamic-unpinned-pool-secret-999"
         so = fb.compile_getenv_shim(tmp, "FB_DYNAMIC_POOL_KEY", marker, secret)
 
@@ -152,6 +153,7 @@ def test_unpinned_preflight_recovers_to_primary_when_credential_usable() -> None
             )
             cfg = fb.base_config(fv, defs, "prim", "m-a", {"prim/m-a": ["back1/m-b"]})
             extra_env = fb.shim_preload_env(so)
+            extra_env["HAX_EVENT_LOG"] = str(event_log)
             term = fb.open_repl(home, home / "wd", cfg, extra_env=extra_env)
             try:
                 fb.send_turn(term, "first preflight", "UNPINNED_BACKUP_TURN_ONE")
@@ -181,6 +183,38 @@ def test_unpinned_preflight_recovers_to_primary_when_credential_usable() -> None
                 )
             finally:
                 term.close()
+
+            records = [
+                json.loads(line) for line in event_log.read_text(encoding="utf-8").splitlines()
+            ]
+            returned = [
+                record["data"]
+                for record in records
+                if record["event"] == "fallback.turn_reset"
+                and record["data"]["action"] == "returned_to_primary"
+            ]
+            harness.expect(
+                len(returned) == 1,
+                f"one return-to-primary reset expected, got {len(returned)}",
+            )
+            if returned:
+                reset = returned[0]
+                harness.expect(
+                    reset["action"] == "returned_to_primary",
+                    f"returned reset action: {reset['action']}",
+                )
+                harness.expect(
+                    reset["unpinned"] is True,
+                    f"returned reset unpinned: {reset['unpinned']}",
+                )
+                harness.expect(
+                    reset["chain_index_before"] == 0,
+                    f"returned reset prior chain index: {reset['chain_index_before']}",
+                )
+                harness.expect(
+                    reset["chain_index_after"] == -1,
+                    f"returned reset resulting chain index: {reset['chain_index_after']}",
+                )
 
 
 def test_resume_starts_at_configured_primary() -> None:

@@ -357,11 +357,12 @@ void provider_fallback_begin_user_turn(struct agent_session *session, struct pro
             return; /* stay on the active fallback through this user turn and its tool loops */
         }
         int from_index = session->serving.chain_index;
+        int from_unpinned = session->serving.unpinned;
         agent_session_clear_serving(session);
         /* Re-warm the configured primary model on return: a same-provider fallback target may
          * have replaced the model report on the shared provider instance. */
         model_meta_refresh(primary, session->model);
-        event_log_fallback_turn_reset(EL_RESET_RETURNED, from_index, session->serving.unpinned,
+        event_log_fallback_turn_reset(EL_RESET_RETURNED, from_index, from_unpinned,
                                       provider_stable_id(primary), session->model);
     }
 
