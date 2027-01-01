@@ -732,8 +732,14 @@ static void codex_auth_begin_user_turn(void *auth)
     struct codex_auth_session *session = auth;
     session->auth_refreshed_stream = 0;
     int guard_slot = session->sel.current < session->pool.count ? (int)session->sel.current : -1;
-    int strategy_rr =
-        codex_rotation_strategy_for(session->config_prefix) == CODEX_ROTATION_ROUND_ROBIN;
+    int short_circuit = session->sel.pin_explicit ||
+                        session->auth.source != CODEX_AUTH_SOURCE_HAX || session->pool.count == 0;
+    enum codex_rotation_strategy strategy = CODEX_ROTATION_FAILOVER;
+    if (!short_circuit)
+        strategy = codex_rotation_strategy_for(session->config_prefix);
+    else if (event_log_is_enabled())
+        strategy = codex_rotation_strategy_for_quiet(session->config_prefix);
+    int strategy_rr = strategy == CODEX_ROTATION_ROUND_ROBIN;
     if (session->sel.pin_explicit) {
         event_log_pool_rotate(EL_POOL_CODEX, strategy_rr, EL_ROT_HARD_PIN, guard_slot, guard_slot,
                               (int)session->pool.count, session->sel.pin_explicit != 0);
@@ -749,7 +755,7 @@ static void codex_auth_begin_user_turn(void *auth)
                               (int)session->pool.count, session->sel.pin_explicit != 0);
         return;
     }
-    if (codex_rotation_strategy_for(session->config_prefix) != CODEX_ROTATION_ROUND_ROBIN) {
+    if (strategy != CODEX_ROTATION_ROUND_ROBIN) {
         event_log_pool_rotate(EL_POOL_CODEX, strategy_rr, EL_ROT_NOT_ROUND_ROBIN, guard_slot,
                               guard_slot, (int)session->pool.count, session->sel.pin_explicit != 0);
         return;

@@ -197,35 +197,47 @@ size_t codex_account_pool_next(const struct codex_account_pool *pool, size_t fro
     return pool_next_usable_ex(&hooks, from, exclude);
 }
 
-static enum codex_rotation_strategy strategy_from_value(const char *key, const char *value)
+static enum codex_rotation_strategy strategy_from_value(const char *key, const char *value,
+                                                        int warn)
 {
     if (value && strcmp(value, "round-robin") == 0)
         return CODEX_ROTATION_ROUND_ROBIN;
-    if (!config_accounts_strategy_valid(value))
+    if (warn && !config_accounts_strategy_valid(value))
         hax_warn("invalid value '%s' for %s (expected failover or round-robin)", value ? value : "",
                  key);
     return CODEX_ROTATION_FAILOVER;
 }
 
-enum codex_rotation_strategy codex_rotation_strategy_current(void)
-{
-    return strategy_from_value("accounts.strategy", config_str("accounts.strategy"));
-}
-
-enum codex_rotation_strategy codex_rotation_strategy_for(const char *config_prefix)
+static enum codex_rotation_strategy codex_rotation_strategy_for_impl(const char *config_prefix,
+                                                                     int warn)
 {
     if (config_prefix && *config_prefix) {
         char *key = xasprintf("%s.accounts.strategy", config_prefix);
         const json_t *node = config_json_node(key);
         if (node) {
             const char *value = json_is_string(node) ? json_string_value(node) : NULL;
-            enum codex_rotation_strategy strategy = strategy_from_value(key, value);
+            enum codex_rotation_strategy strategy = strategy_from_value(key, value, warn);
             free(key);
             return strategy;
         }
         free(key);
     }
-    return codex_rotation_strategy_current();
+    return strategy_from_value("accounts.strategy", config_str("accounts.strategy"), warn);
+}
+
+enum codex_rotation_strategy codex_rotation_strategy_current(void)
+{
+    return strategy_from_value("accounts.strategy", config_str("accounts.strategy"), 1);
+}
+
+enum codex_rotation_strategy codex_rotation_strategy_for(const char *config_prefix)
+{
+    return codex_rotation_strategy_for_impl(config_prefix, 1);
+}
+
+enum codex_rotation_strategy codex_rotation_strategy_for_quiet(const char *config_prefix)
+{
+    return codex_rotation_strategy_for_impl(config_prefix, 0);
 }
 
 enum codex_accounts_action codex_accounts_parse_command(const char *argument, char **target_out,

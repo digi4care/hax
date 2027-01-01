@@ -592,6 +592,16 @@ static const char *pin_result_str(enum event_log_pin_result r, const char **leve
     return NULL;
 }
 
+int event_log_is_enabled(void)
+{
+    int saved = errno;
+    pthread_mutex_lock(&el_mu);
+    int enabled = el.fd >= 0 && !el.broken;
+    pthread_mutex_unlock(&el_mu);
+    errno = saved;
+    return enabled;
+}
+
 void event_log_init(const char *path)
 {
     int saved = errno;

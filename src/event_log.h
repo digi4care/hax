@@ -99,6 +99,9 @@ enum event_log_pin_result {
     EL_PIN_CLEARED,
 };
 
+/* Non-zero while the event log sink is open and healthy; no allocation, preserves errno. */
+int event_log_is_enabled(void);
+
 void event_log_init(const char *path);
 void event_log_shutdown(int exit_code);
 void event_log_session_init(const char *provider, const char *model,
